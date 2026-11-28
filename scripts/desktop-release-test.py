@@ -41,6 +41,8 @@ if name == 'npm':
  sys.exit(0)
 p=pathlib.Path(os.environ['REHEARSAL_STATE']); s=json.loads(p.read_text())
 if name == 'lsof':
+ if s.get('fail_listener_verify') and not s['job']:
+  print('fixture listener verification failed',file=sys.stderr); sys.exit(75)
  if s.get('real_listener'):
   import subprocess
   result=subprocess.run([s['real_lsof'],*a],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
@@ -50,6 +52,8 @@ if name == 'lsof':
  sys.exit(1)
 if name == 'launchctl':
  if a[0] == 'print':
+  if not s['job'] and s.get('fail_job_verify'):
+   print('fixture job verification failed',file=sys.stderr); sys.exit(74)
   if not s['job']: sys.exit(113)
   print('path = '+s['plist']); print(s['program']); print('pid = '+str(s.get('pid',123))); sys.exit(0)
  if a[0] == 'bootstrap':
@@ -75,6 +79,8 @@ if name == 'launchctl':
      child.terminate(); sys.exit(9)
   else: sys.exit(9)
  if a[0] == 'bootout':
+  if s.get('fail_job_remove'):
+   print('fixture job removal failed',file=sys.stderr); sys.exit(73)
   if s.get('bootout_113_absent'):
    s['job']=False; p.write_text(json.dumps(s)); print('fixture already absent',file=sys.stderr); sys.exit(113)
   if s.get('bootout_113_present'):
@@ -90,6 +96,8 @@ if name == 'launchctl':
   else: sys.exit(9)
 elif name == 'tailscale':
  if a[:2] == ['serve','status']:
+  if not s['mapping'] and s.get('fail_publication_verify'):
+   print('fixture publication verification failed',file=sys.stderr); sys.exit(72)
   tcp={}; web={}
   if s['foreign']['mapping']:
    tcp['23456']={'HTTPS': True}; web['other.example:23456']={'Handlers': {'/': {'Proxy': 'http://127.0.0.1:8080'}}}
@@ -524,6 +532,52 @@ p.write_text(json.dumps(s))
         self.assertIn('job_remove', result.stderr)
         records=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
         self.assertTrue(any(row.get('step') == 'job_remove' and row.get('exit_status') == 113 and 'fixture still present' in row.get('stderr','') for row in records))
+
+    def assert_rollback_fault_logged(self, flag, step, status, marker):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        state=self.read_state(); state[flag]=True; self.state.write_text(json.dumps(state))
+        result=self.run_release('rollback')
+        self.assertNotEqual(result.returncode, 0); self.assertIn(step, result.stderr)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step') == step and row.get('exit_status') == status and marker in row.get('stderr','') for row in rows))
+
+    def test_publication_verify_fault_is_named_and_logged(self):
+        self.assert_rollback_fault_logged('fail_publication_verify', 'publication_verify', 72, 'fixture publication verification failed')
+
+    def test_job_remove_fault_is_named_and_logged(self):
+        self.assert_rollback_fault_logged('fail_job_remove', 'job_remove', 73, 'fixture job removal failed')
+
+    def test_job_verify_fault_is_named_and_logged(self):
+        self.assert_rollback_fault_logged('fail_job_verify', 'job_verify', 74, 'fixture job verification failed')
+
+    def test_listener_verify_fault_is_named_and_logged(self):
+        self.assert_rollback_fault_logged('fail_listener_verify', 'listener_verify', 75, 'fixture listener verification failed')
+
+    def assert_filesystem_fault_logged(self, operation, step):
+        import importlib.util
+        from unittest import mock
+        self.assertEqual(self.run_release('install').returncode, 0)
+        spec=importlib.util.spec_from_file_location('desktop_release_fault', SCRIPT); module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        config,_=module.load_config(str(self.config), for_rollback=True)
+        target=self.root/'desktop.plist'
+        original=pathlib.Path.unlink
+        def unlink(path, *args, **kwargs):
+            if path == target: raise PermissionError('fixture plist removal failed')
+            return original(path,*args,**kwargs)
+        patcher=mock.patch.object(pathlib.Path, 'unlink', unlink) if operation == 'plist' else mock.patch.object(shutil, 'rmtree', side_effect=PermissionError('fixture release removal failed'))
+        try:
+            with patcher:
+                with self.assertRaisesRegex(module.ReleaseError, step): module.rollback_first(str(self.config), config)
+        finally:
+            if module._rollback_journal_fd is not None: os.close(module._rollback_journal_fd); module._rollback_journal_fd=None
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step') == step and row.get('exit_status') == 1 and 'fixture' in row.get('stderr','') for row in rows))
+
+    def test_plist_remove_fault_is_named_and_logged(self):
+        self.assert_filesystem_fault_logged('plist', 'plist_remove')
+
+    def test_release_remove_fault_is_named_and_logged(self):
+        self.assert_filesystem_fault_logged('release', 'release_remove')
 
     def test_rollback_started_from_release_uses_caller_checker_after_cleanup(self):
         self.assertEqual(self.run_release('install').returncode, 0)
