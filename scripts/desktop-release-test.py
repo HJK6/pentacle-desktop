@@ -2,7 +2,7 @@
 """Exercise release collision, install, failure and put-back with inert tools."""
 import hashlib, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, unittest
 
-SCRIPT = pathlib.Path(os.environ.get('RELEASE_SCRIPT', str(pathlib.Path(__file__).with_name('desktop-release.py'))))
+SCRIPT = pathlib.Path(os.environ.get('RELEASE_SCRIPT', str(pathlib.Path(__file__).with_name('desktop-release.py')))).resolve()
 
 class ReleaseRehearsal(unittest.TestCase):
     def setUp(self):
@@ -119,7 +119,10 @@ p.write_text(json.dumps(s))
         subprocess.run(['git', 'config', 'user.name', 'Fixture'], cwd=self.repo, check=True)
         subprocess.run(['git', 'config', 'user.email', 'fixture@example.com'], cwd=self.repo, check=True)
         (self.repo / 'package.json').write_text('{}')
-        subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+        (self.repo/'scripts').mkdir()
+        shutil.copyfile(SCRIPT, self.repo/'scripts/desktop-release.py')
+        (self.repo/'scripts/desktop-probe.cjs').write_text('import json\nprint(json.dumps({"ok": True, "verdicts": {"continuity": True}}))\n')
+        subprocess.run(['git', 'add', 'package.json', 'scripts'], cwd=self.repo, check=True)
         subprocess.run(['git', 'commit', '-qm', 'fixture'], cwd=self.repo, check=True)
         self.sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
         (self.root/'credential').write_text('fixture'); (self.root/'credential').chmod(0o600)
@@ -141,6 +144,9 @@ p.write_text(json.dumps(s))
             'launchctl': str(self.bin/'launchctl'), 'tailscale': str(self.bin/'tailscale'), 'lsof': str(self.bin/'lsof'),
             'npm': str(self.bin/'npm'), 'node': sys.executable}))
         self.config.chmod(0o600)
+        before = self.root/'before-receipt.json'
+        before.write_text(json.dumps({'ok': True, 'live': True, 'web': 'a'*64, 'daemon': 'b'*64, 'runtime_sha': 'c'*40}))
+        before.chmod(0o600)
         self.env = dict(os.environ, REHEARSAL_STATE=str(self.state))
     def tearDown(self):
         state = self.read_state()
@@ -158,7 +164,7 @@ p.write_text(json.dumps(s))
     def run_release(self, operation, sha=None):
         args = [sys.executable, str(SCRIPT), operation, str(self.config)]
         if operation == 'install': args += [str(self.repo), sha or self.sha]
-        return subprocess.run(args, env=self.env, capture_output=True, text=True)
+        return subprocess.run(args, env=self.env, cwd=self.repo, capture_output=True, text=True)
     def read_state(self):
         # A stand-in may be replacing its JSON while the concurrency test polls.
         for attempt in range(50):
@@ -391,7 +397,9 @@ p.write_text(json.dumps(s))
         self.assertTrue((release/'asset-manifest.json').is_file())
         self.assertEqual(release.stat().st_mode & 0o222, 0)
         with socket.create_connection(('127.0.0.1', self.port), timeout=2): pass
-        self.assertEqual(self.run_release('rollback').returncode, 0)
+        rollback = self.run_release('rollback')
+        self.assertEqual(rollback.returncode, 2, rollback.stderr)
+        self.assertIn('continuity_unproven', rollback.stderr)
         with socket.socket() as probe:
             self.assertNotEqual(probe.connect_ex(('127.0.0.1', self.port)), 0)
         self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
@@ -516,6 +524,18 @@ p.write_text(json.dumps(s))
         self.assertIn('job_remove', result.stderr)
         records=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
         self.assertTrue(any(row.get('step') == 'job_remove' and row.get('exit_status') == 113 and 'fixture still present' in row.get('stderr','') for row in records))
+
+    def test_rollback_started_from_release_uses_caller_checker_after_cleanup(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        released = self.root/'releases'/self.sha/'app/scripts/desktop-release.py'
+        self.assertTrue(released.is_file())
+        result = subprocess.run([sys.executable, str(released), 'rollback', str(self.config)],
+                                env=self.env, cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('rollback pass', result.stdout)
+        self.assertFalse((self.root/'releases').exists())
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step') == 'continuity' and row.get('verdict') == 'pass' for row in rows))
 
     def test_profile_credential_symlink_is_refused_before_activation(self):
         link = self.root/'credential-link'; link.symlink_to(self.root/'credential')

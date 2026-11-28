@@ -409,10 +409,22 @@ class ProbeFailure extends Error { constructor(verdict) { super('probe failed');
 async function runProbe(argv, suppliedIO = null) {
   let phase = 'inputs';
   try {
-  if (!['before', 'after'].includes(argv[0]) || !path.isAbsolute(argv[1] || '') || (argv[0] === 'after' && (!path.isAbsolute(argv[2] || '') || !/^[a-f0-9]{40}$/.test(argv[3] || ''))))
+  if (!['before', 'after', 'continuity'].includes(argv[0]) || !path.isAbsolute(argv[1] || '') || (['after', 'continuity'].includes(argv[0]) && !path.isAbsolute(argv[2] || '')) || (argv[0] === 'after' && !/^[a-f0-9]{40}$/.test(argv[3] || '')))
     throw new Error('probe input unavailable');
   const configPath = argv[1], { config, profile } = loadPrivateInputs(configPath), io = suppliedIO || createIO(config);
   if (config.identity !== 'tailscale' || typeof profile.chatStream?.url !== 'string') throw new Error('probe input unavailable');
+  if (argv[0] === 'continuity') {
+    phase = 'baseline';
+    const info = fs.lstatSync(argv[2]);
+    if (info.isSymbolicLink() || !info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) || info.size > 16384) throw new Error('baseline unavailable');
+    const baseline = JSON.parse(fs.readFileSync(argv[2], 'utf8'));
+    if (baseline.ok !== true || baseline.live !== true || !/^[a-f0-9]{64}$/.test(baseline.web || '') ||
+        !/^[a-f0-9]{64}$/.test(baseline.daemon || '') || !/^[a-f0-9]{40}$/.test(baseline.runtime_sha || '')) throw new Error('baseline unavailable');
+    phase = 'priorServices';
+    const current = await captureCurrent(io, profile.chatStream.url);
+    const matches = compareBaseline(baseline, current) && current.runtime_sha === baseline.runtime_sha;
+    return { ok: matches, verdicts: { continuity: matches } };
+  }
   phase = 'priorServices';
   const current = await captureCurrent(io, profile.chatStream.url, true);
   phase = 'desktopPreimage';
@@ -458,7 +470,9 @@ async function runProbe(argv, suppliedIO = null) {
   const manifest = JSON.parse(fs.readFileSync(path.join(config.release_root, state.sha, 'asset-manifest.json'), 'utf8'));
   const entry = fs.readFileSync(path.join(release, 'renderer/dist/web/next/index.html'));
   const assets = await verifyAssets(async name => {
-    const response = await io.get(config.origin, name === 'next/index.html' ? '/next/' : '/' + name);
+    const routes = { 'next/index.html': '/next/', 'next/design-embed.html': '/next/embed/design',
+      'next/forge-embed.html': '/next/embed/forge' };
+    const response = await io.get(config.origin, routes[name] || '/' + name);
     return response.status === 200 ? response.body : null;
   }, manifest, entry, publicConfig);
   phase = 'privateData';

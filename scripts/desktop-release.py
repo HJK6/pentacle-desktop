@@ -145,8 +145,47 @@ def load_config(path, *, for_rollback=False):
             raise ReleaseError('deployment overlaps a data root')
     return config, __import__('hashlib').sha256(profile_bytes).hexdigest()
 
-def run_capture(argv):
-    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+_rollback_journal_fd = None
+_rollback_step_name = None
+
+def open_rollback_journal(config_path):
+    global _rollback_journal_fd
+    if _rollback_journal_fd is not None:
+        return
+    parent = Path(config_path).parent
+    path = parent / '.desktop-rollback-log.jsonl'
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+        os.close(fd)
+        raise ReleaseError('rollback journal unavailable')
+    _rollback_journal_fd = fd
+
+def journal(step, exit_status, stderr='', **fields):
+    if _rollback_journal_fd is None:
+        raise ReleaseError('rollback journal unavailable')
+    row = {'step': step, 'exit_status': exit_status, 'stderr': stderr, **fields}
+    os.write(_rollback_journal_fd, (json.dumps(row, sort_keys=True) + '\n').encode())
+    os.fsync(_rollback_journal_fd)
+
+def rollback_step(name, function):
+    global _rollback_step_name
+    previous, _rollback_step_name = _rollback_step_name, name
+    try:
+        result = function()
+        journal(name, 0)
+        return result
+    except Exception as error:
+        journal(name, 1, str(error))
+        raise ReleaseError(name + ' failed') from None
+    finally:
+        _rollback_step_name = previous
+
+def run_capture(argv, **kwargs):
+    result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, **kwargs)
+    if _rollback_step_name is not None:
+        journal(_rollback_step_name, result.returncode, result.stderr.decode(errors='replace'))
+    return result
 
 def empty_slots(config):
     plist = Path(config['plist'])
@@ -428,52 +467,71 @@ def install_first(config_path, config, repo, sha, expected_profile):
 def rollback_first(config_path, config):
     import hashlib
     import shutil
+    open_rollback_journal(config_path)
     state_file = state_path(config_path)
     state = read_state(state_file)
-    if state.get('config_sha256') != config_fingerprint(config):
-        raise ReleaseError('configuration changed since installation')
-    plist = Path(config['plist'])
-    if plist.is_symlink():
-        raise ReleaseError('service ownership verification failed')
-    if plist.exists() and hashlib.sha256(plist.read_bytes()).hexdigest() != state.get('plist_sha256'):
-        raise ReleaseError('service ownership verification failed')
-    root = Path(config['release_root'])
-    if root.is_symlink() or (root.exists() and (not root.is_dir() or str(root.stat().st_ino) != state.get('root_inode'))):
-        raise ReleaseError('release ownership verification failed')
-    if root.exists():
-        release = root/state['sha']
-        if ([item.name for item in root.iterdir()] != [state['sha']] or release.is_symlink()
-                or not release.is_dir() or str(release.stat().st_ino) != state.get('release_inode')
-                or (state.get('release_digest') is None and state.get('phase') != 'building')
-                or (state.get('release_digest') is not None and release_digest(release) != state['release_digest'])):
-            raise ReleaseError('release tree verification failed')
-    current = publication_state(config)
+    plist, root = Path(config['plist']), Path(config['release_root'])
+    def ownership():
+        if state.get('config_sha256') != config_fingerprint(config):
+            raise ReleaseError('configuration changed since installation')
+        if plist.is_symlink() or (plist.exists() and hashlib.sha256(plist.read_bytes()).hexdigest() != state.get('plist_sha256')):
+            raise ReleaseError('service ownership verification failed')
+        if root.is_symlink() or (root.exists() and (not root.is_dir() or str(root.stat().st_ino) != state.get('root_inode'))):
+            raise ReleaseError('release ownership verification failed')
+        if root.exists():
+            release = root/state['sha']
+            if ([item.name for item in root.iterdir()] != [state['sha']] or release.is_symlink() or
+                    not release.is_dir() or str(release.stat().st_ino) != state.get('release_inode') or
+                    (state.get('release_digest') is None and state.get('phase') != 'building') or
+                    (state.get('release_digest') is not None and release_digest(release) != state['release_digest'])):
+                raise ReleaseError('release tree verification failed')
+    rollback_step('ownership', ownership)
+    current = rollback_step('publication_status', lambda: publication_state(config))
+    has_mapping = rollback_step('publication_ownership', lambda: owned_mapping(config, current))
+    pid = rollback_step('job_status', lambda: owned_job(config, state))
+    rollback_step('listener_ownership', lambda: ensure_listener_owned(config, pid))
     port = str(config['https_port'])
-    has_mapping = owned_mapping(config, current)
-    pid = owned_job(config, state)
-    ensure_listener_owned(config, pid)
-
     if has_mapping:
-        removal = run_capture([config['tailscale'], 'serve', f"--https={port}", 'off'])
-        if removal.returncode:
-            raise ReleaseError('publication rollback failed')
-        after = run_capture([config['tailscale'], 'serve', 'status', '--json'])
-        if after.returncode or port in json.loads(after.stdout).get('TCP', {}):
-            raise ReleaseError('publication rollback not verified')
+        def remove_publication():
+            result = run_capture([config['tailscale'], 'serve', f'--https={port}', 'off'])
+            if result.returncode:
+                raise ReleaseError('publication rollback failed')
+        rollback_step('publication_remove', remove_publication)
+        def verify_publication():
+            result = run_capture([config['tailscale'], 'serve', 'status', '--json'])
+            if result.returncode or port in json.loads(result.stdout).get('TCP', {}):
+                raise ReleaseError('publication rollback not verified')
+        rollback_step('publication_verify', verify_publication)
     if pid is not None:
-        if run_capture([config['launchctl'], 'bootout', f"gui/{os.getuid()}/{config['label']}"]).returncode:
-            raise ReleaseError('service rollback failed')
-        after = run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"])
-        if after.returncode != 113:
-            raise ReleaseError('service rollback not verified')
-    wait_listener_absent(config)
-    if plist.exists():
-        plist.unlink()
-    if root.exists():
-        # The root was created exclusively by this transaction and is private.
-        make_owned_tree_removable(root)
-        shutil.rmtree(root)
-    state_file.unlink()
+        def remove_job():
+            result = run_capture([config['launchctl'], 'bootout', f'gui/{os.getuid()}/{config["label"]}'])
+            if result.returncode not in (0, 113):
+                raise ReleaseError('service rollback failed')
+            if result.returncode == 113:
+                after = run_capture([config['launchctl'], 'print', f'gui/{os.getuid()}/{config["label"]}'])
+                if after.returncode != 113:
+                    raise ReleaseError('service still present')
+        rollback_step('job_remove', remove_job)
+        def verify_job():
+            result = run_capture([config['launchctl'], 'print', f'gui/{os.getuid()}/{config["label"]}'])
+            if result.returncode != 113:
+                raise ReleaseError('service rollback not verified')
+        rollback_step('job_verify', verify_job)
+    rollback_step('listener_verify', lambda: wait_listener_absent(config))
+    rollback_step('plist_remove', lambda: plist.unlink() if plist.exists() else None)
+    def remove_release():
+        if root.exists():
+            make_owned_tree_removable(root)
+            shutil.rmtree(root)
+    rollback_step('release_remove', remove_release)
+    def readback():
+        current = publication_state(config)
+        if (plist.exists() or root.exists() or owned_job(config, state) is not None or listener_pids(config) or
+                str(config['https_port']) in current['TCP'] or
+                any(key.endswith(':' + str(config['https_port'])) for key in current['Web'])):
+            raise ReleaseError('desktop cleanup not verified')
+    rollback_step('desktop_readback', readback)
+    rollback_step('state_remove', lambda: state_file.unlink())
 
 def listener_pids(config):
     result = run_capture([config['lsof'], '-nP', f"-iTCP:{config['port']}", '-sTCP:LISTEN', '-t'])
@@ -606,6 +664,10 @@ def install_upgrade(config_path, config, repo, sha, expected_profile):
         raise
 
 def rollback_upgrade(config_path, config):
+    open_rollback_journal(config_path)
+    return rollback_step('upgrade_cleanup', lambda: _rollback_upgrade(config_path, config))
+
+def _rollback_upgrade(config_path, config):
     import base64
     import hashlib
     import shutil
@@ -630,9 +692,8 @@ def rollback_upgrade(config_path, config):
         raise ReleaseError('preimage release verification failed')
     try:
         validated_profile = profile_fingerprint(config)
-        validation = subprocess.run([config['node'], str(old_release/'app/server/index.js'), '--validate-desktop-config'],
-            env={'PATH': os.environ.get('PATH', ''), 'PENTACLE_DESKTOP_CONFIG': str(Path(config_path).resolve())},
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        validation = run_capture([config['node'], str(old_release/'app/server/index.js'), '--validate-desktop-config'],
+            env={'PATH': os.environ.get('PATH', ''), 'PENTACLE_DESKTOP_CONFIG': str(Path(config_path).resolve())}, timeout=30)
         if validation.returncode or profile_fingerprint(config) != validated_profile:
             raise ReleaseError('previous release profile invalid')
     except (ReleaseError, OSError, subprocess.TimeoutExpired):
@@ -664,9 +725,12 @@ def rollback_upgrade(config_path, config):
         active = state if new_program in lines else old
         ensure_listener_owned(config, owned_job(config, active))
         if new_program in lines:
-            if run_capture([config['launchctl'], 'bootout', f"gui/{os.getuid()}/{config['label']}"]).returncode:
+            removal = run_capture([config['launchctl'], 'bootout', f"gui/{os.getuid()}/{config['label']}"])
+            if removal.returncode not in (0, 113):
                 raise ReleaseError('service rollback failed')
             job = run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"])
+            if job.returncode != 113:
+                raise ReleaseError('service rollback not verified')
             wait_listener_absent(config)
     if job.returncode not in (0, 113):
         raise ReleaseError('service state unavailable')
@@ -686,13 +750,48 @@ def rollback_upgrade(config_path, config):
     old['profile_sha256'] = validated_profile
     save_state(state_file, old)
 
+
+def continuity_after_cleanup(config_path, config, release_sha):
+    checkout = Path.cwd().resolve()
+    root = Path(config['release_root']).resolve()
+    receipt = Path(config_path).parent / 'before-receipt.json'
+    checker = checkout / 'scripts' / 'desktop-probe.cjs'
+    try:
+        if checkout.is_relative_to(root) or checker.resolve().is_relative_to(root) or not checker.is_file():
+            return 'continuity_unproven'
+        read_private_input(config['profile'], content=True)
+        read_private_input(receipt, content=True)
+        top = run_capture(['git', '-C', str(checkout), 'rev-parse', '--show-toplevel'])
+        clean = run_capture(['git', '-C', str(checkout), 'status', '--porcelain', '--untracked-files=normal'])
+        head_tree = run_capture(['git', '-C', str(checkout), 'rev-parse', 'HEAD^{tree}'])
+        release_tree = run_capture(['git', '-C', str(checkout), 'rev-parse', release_sha + '^{tree}'])
+        if (top.returncode or Path(top.stdout.decode().strip()).resolve() != checkout or clean.returncode or clean.stdout.strip() or
+                head_tree.returncode or release_tree.returncode or head_tree.stdout.strip() != release_tree.stdout.strip()):
+            return 'continuity_unproven'
+        result = run_capture([config['node'], str(checker), 'continuity', str(config_path), str(receipt)])
+        try:
+            value = json.loads(result.stdout)
+        except (ValueError, TypeError):
+            return 'continuity_unproven'
+        if result.returncode == 0 and value.get('ok') is True and value.get('verdicts', {}).get('continuity') is True:
+            return 'pass'
+        if value.get('verdicts', {}).get('continuity') is False:
+            return 'fail'
+        return 'continuity_unproven'
+    except (OSError, ValueError, ReleaseError):
+        return 'continuity_unproven'
+
 if __name__ == '__main__':
     lock_fd = None
     try:
         if len(sys.argv) < 3 or sys.argv[1] not in ('install', 'rollback'):
             raise ReleaseError('invalid invocation')
         lock_fd = acquire_config_lock(sys.argv[2])
-        config, expected_profile = load_config(sys.argv[2], for_rollback=sys.argv[1] == 'rollback')
+        if sys.argv[1] == 'rollback':
+            open_rollback_journal(sys.argv[2])
+            config, expected_profile = rollback_step('config', lambda: load_config(sys.argv[2], for_rollback=True))
+        else:
+            config, expected_profile = load_config(sys.argv[2])
         state_file = state_path(sys.argv[2])
         if sys.argv[1] == 'install' and len(sys.argv) == 5:
             if state_file.exists() or state_file.is_symlink():
@@ -700,8 +799,14 @@ if __name__ == '__main__':
             else:
                 install_first(sys.argv[2], config, sys.argv[3], sys.argv[4], expected_profile)
         elif sys.argv[1] == 'rollback' and len(sys.argv) == 3:
-            state = read_state(state_file)
+            state = rollback_step('state', lambda: read_state(state_file))
             (rollback_upgrade if state.get('previous') else rollback_first)(sys.argv[2], config)
+            continuity = rollback_step('continuity', lambda: continuity_after_cleanup(sys.argv[2], config, state['sha']))
+            journal('continuity', 0 if continuity == 'pass' else (1 if continuity == 'fail' else 2), verdict=continuity)
+            if continuity != 'pass':
+                print(continuity, file=sys.stderr)
+                sys.exit(1 if continuity == 'fail' else 2)
+            print('rollback pass')
         else:
             raise ReleaseError('invalid invocation')
     except ReleaseError as error:
@@ -713,3 +818,5 @@ if __name__ == '__main__':
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
+        if _rollback_journal_fd is not None:
+            os.close(_rollback_journal_fd)
