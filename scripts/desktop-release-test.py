@@ -674,8 +674,8 @@ with mock.patch.object(pathlib.Path,'unlink',unlink): runpy.run_path(script,run_
 const {EventEmitter}=require('node:events');
 const child=require('node:child_process'); const original=child.execFileSync;
 child.execFileSync=(program,args,options)=>{
- if(program==='ps') return '123 node /example/release/server --profile demo\\n'+(process.env.CONTROL_MISSING_DAEMON?'':'456 python /example/services/chat-stream-v2/main.py --db fixture\\n');
- if(args.includes('-F')) return args.includes('123')?'p123\\nn127.0.0.1:34567\\n':'p456\\nn127.0.0.1:23456\\n';
+ if(program==='ps') return '123 node /example/release/server --profile demo\n'+(process.env.CONTROL_MISSING_DAEMON?'':'456 python /example/services/chat-stream-v2/main.py --db fixture\n');
+ if(args.includes('-F')) return args.includes('123')?'p123\nn127.0.0.1:34567\n':'p456\nn127.0.0.1:23456\n';
  if(args[0]==='serve' && args[1]==='status') return JSON.stringify({TCP:{443:{HTTPS:true}},Web:{'example.com:443':{Handlers:{'/':{Proxy:'http://127.0.0.1:34567'}}}}});
  return original(program,args,options);
 };
