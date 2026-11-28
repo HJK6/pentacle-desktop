@@ -274,3 +274,5 @@ These source tests stay in pentacle with their legacy code; none asserts routes,
 The next-only build test replaces assertions about the removed legacy bundle with entry-asset and metadata checks. The copied voice-integration test retains all shared host/client checks; its legacy-composer-only case stays with the source test.
 
 The identity-host test expects the authorized root redirect to the new web while retaining its identity-rejection assertions.
+
+The desktop gate compares the observed welcome range with the desktop build range as well as checking the connected seeded snapshot. The provisional build range is replaced by the wave-1 bridge literal at final import.

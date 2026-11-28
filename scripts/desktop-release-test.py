@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise release collision, install, failure and put-back with inert tools."""
-import json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, unittest
+import hashlib, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, unittest
 
 SCRIPT = pathlib.Path(os.environ.get('RELEASE_SCRIPT', str(pathlib.Path(__file__).with_name('desktop-release.py'))))
 
@@ -384,6 +384,9 @@ p.write_text(json.dumps(s))
             self.assertNotEqual(probe.connect_ex(('127.0.0.1', self.port)), 0)
         self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
         self.assertFalse((self.root/'desktop.plist').exists()); self.assertFalse((self.root/'releases').exists())
+        mutations = json.dumps(self.read_state().get('mutations', []), sort_keys=True, separators=(',', ':')).encode()
+        print('REHEARSAL_RECEIPT candidate=' + self.sha + ' script_sha256=' + hashlib.sha256(SCRIPT.read_bytes()).hexdigest() +
+              ' mutations_sha256=' + hashlib.sha256(mutations).hexdigest() + ' listener_removed=true')
 
     def test_release_path_inside_shared_data_root_is_refused(self):
         config = json.loads(self.config.read_text()); config['release_root'] = str(self.catalog/'unwanted'); self.config.write_text(json.dumps(config))

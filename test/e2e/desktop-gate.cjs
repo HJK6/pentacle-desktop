@@ -42,6 +42,13 @@ function validWelcome(frame, pin) {
     frame.min_protocol_version <= frame.protocol_version && frame.protocol_version <= frame.max_protocol_version;
 }
 
+function rangesOverlap(client, welcome) {
+  const valid = value => Number.isInteger(value?.min_protocol_version) && Number.isInteger(value?.max_protocol_version) &&
+    value.min_protocol_version > 0 && value.min_protocol_version <= value.max_protocol_version;
+  return valid(client) && valid(welcome) && client.min_protocol_version <= welcome.max_protocol_version &&
+    welcome.min_protocol_version <= client.max_protocol_version;
+}
+
 function port() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -159,6 +166,8 @@ async function main() {
       }, null, { timeout: 15000 });
     } catch (_) { throw new GateError('desktop compatibility assertion failed'); }
     const snapshot = await page.evaluate(() => window.cc.getChatStreamState());
+    const clientRange = JSON.parse(fs.readFileSync(path.join(desktop, 'renderer/dist/web/build-commit.json'), 'utf8'));
+    assert(rangesOverlap(clientRange, frame), 'desktop compatibility assertion failed');
     assert(snapshot.runtime_sha === pin.commit, 'desktop runtime identity assertion failed');
     console.log('desktop compatibility assertion passed; seeded snapshot observed');
   } catch (error) {
@@ -186,4 +195,4 @@ async function main() {
 if (require.main === module) {
   main().catch(error => { console.error(error instanceof GateError ? error.message : 'desktop gate failed'); process.exitCode = 1; });
 }
-module.exports = { validFixtureEnv, validWelcome, welcomeReady };
+module.exports = { validFixtureEnv, validWelcome, welcomeReady, rangesOverlap };
