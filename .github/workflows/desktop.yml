@@ -103,6 +103,21 @@ jobs:
           npm ci
           npm run build:web
           PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/desktop-browsers" npx playwright install --with-deps chromium
+      - name: Apply valid incompatible daemon range
+        working-directory: daemon
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          file = Path('services/chat-stream-v2/daemon_identity.json')
+          identity = json.loads(file.read_text())
+          assert identity['protocol_version'] == 2
+          assert identity['min_protocol_version'] == 2
+          assert identity['max_protocol_version'] == 2
+          identity.update(protocol_version=3, min_protocol_version=3, max_protocol_version=3)
+          file.write_text(json.dumps(identity, indent=2) + '\n')
+          print('RED patch applied: protocol 3, range 3-3')
+          PY
       - name: Desktop gate
         working-directory: desktop
         run: |

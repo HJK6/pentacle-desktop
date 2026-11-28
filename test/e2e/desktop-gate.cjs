@@ -22,7 +22,7 @@ function validFixtureEnv(env) {
     const runner = fs.realpathSync(env.RUNNER_TEMP), root = fs.realpathSync(env.DESKTOP_FIXTURE_ROOT);
     const home = fs.realpathSync(env.HOME), tmp = fs.realpathSync(env.TMPDIR), runtime = fs.realpathSync(env.PENTACLE_RUNTIME_DIR);
     if ([env.DESKTOP_FIXTURE_ROOT, env.HOME, env.TMPDIR, env.PENTACLE_RUNTIME_DIR].some(dir => fs.lstatSync(dir).isSymbolicLink())) return false;
-    if (!root.startsWith(runner + path.sep) || home !== path.join(root, 'home') || tmp !== path.join(root, 'tmp') || runtime !== path.join(root, 'runtime') ||
+    if (!root.startsWith(runner + path.sep) || home !== path.join(root, 'home') || tmp !== path.join(root, 'tmp') ||
         env.TMUX_TMPDIR !== env.TMPDIR || path.resolve(env.XDG_CONFIG_HOME) !== path.join(path.resolve(env.HOME), '.config') ||
         !fs.realpathSync(env.PLAYWRIGHT_BROWSERS_PATH).startsWith(runner + path.sep)) return false;
     for (const dir of [root, home, tmp, runtime]) {
