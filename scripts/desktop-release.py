@@ -154,11 +154,18 @@ def open_rollback_journal(config_path):
         return
     parent = Path(config_path).parent
     path = parent / '.desktop-rollback-log.jsonl'
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    info = os.fstat(fd)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        try:
+            info = os.fstat(fd)
+        except Exception:
+            os.close(fd)
+            raise
+    except OSError:
+        raise ReleaseError('journal_open failed') from None
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
         os.close(fd)
-        raise ReleaseError('rollback journal unavailable')
+        raise ReleaseError('journal_open failed: rollback journal unavailable')
     _rollback_journal_fd = fd
 
 def journal(step, exit_status, stderr='', **fields):
@@ -177,13 +184,20 @@ def rollback_step(name, function):
     global _rollback_step_name
     previous, _rollback_step_name = _rollback_step_name, name
     try:
-        result = function()
-        journal(name, 0)
+        try:
+            result = function()
+        except Exception as error:
+            try:
+                journal(name, 1, str(error))
+            except Exception:
+                raise ReleaseError(name + ' failed: journal unavailable') from None
+            detail = ': ' + str(error) if isinstance(error, ReleaseError) else ''
+            raise ReleaseError(name + ' failed' + detail) from None
+        try:
+            journal(name, 0)
+        except Exception:
+            raise ReleaseError(name + ' failed: journal unavailable') from None
         return result
-    except Exception as error:
-        journal(name, 1, str(error))
-        detail = ': ' + str(error) if isinstance(error, ReleaseError) else ''
-        raise ReleaseError(name + ' failed' + detail) from None
     finally:
         _rollback_step_name = previous
 
@@ -486,7 +500,7 @@ def rollback_first(config_path, config):
     open_rollback_journal(config_path)
     state_file = state_path(config_path)
     state = rollback_step('state', lambda: read_state(state_file))
-    journal('transaction', 0, state_sha256=__import__('hashlib').sha256(state_file.read_bytes()).hexdigest(), release_sha=state.get('sha'))
+    rollback_step('transaction', lambda: journal('transaction', 0, state_sha256=__import__('hashlib').sha256(state_file.read_bytes()).hexdigest(), release_sha=state.get('sha')))
     plist, root = Path(config['plist']), Path(config['release_root'])
     def ownership():
         if state.get('config_sha256') != config_fingerprint(config):
@@ -759,8 +773,10 @@ def rollback_upgrade(config_path, config):
         rollback_step('job_status', lambda: (_ for _ in ()).throw(ReleaseError('service state unavailable')))
     if job.returncode == 113:
         rollback_step('listener_ownership', lambda: ensure_listener_owned(config, None))
-    if profile_fingerprint(config) != validated_profile:
-        rollback_step('profile_validation', lambda: (_ for _ in ()).throw(ReleaseError('previous release profile invalid')))
+    def recheck_profile():
+        if profile_fingerprint(config) != validated_profile:
+            raise ReleaseError('previous release profile invalid')
+    rollback_step('profile_recheck', recheck_profile)
     if plist_digest != old.get('plist_sha256'):
         rollback_step('plist_restore', lambda: replace_plist(plist, old_bytes, state['previous_plist_mode']))
     if job.returncode == 113:
@@ -840,9 +856,9 @@ if __name__ == '__main__':
             state = rollback_step('state', lambda: read_state(state_file))
             (rollback_upgrade if state.get('previous') else rollback_first)(sys.argv[2], config)
             continuity = rollback_step('continuity', lambda: continuity_after_cleanup(sys.argv[2], config, state['sha']))
-            journal('continuity', 0 if continuity == 'pass' else (1 if continuity == 'fail' else 2), verdict=continuity)
+            rollback_step('continuity_verdict', lambda: journal('continuity', 0 if continuity == 'pass' else (1 if continuity == 'fail' else 2), verdict=continuity))
             if continuity != 'pass':
-                print(continuity, file=sys.stderr)
+                print('continuity failed' if continuity == 'fail' else continuity, file=sys.stderr)
                 sys.exit(1 if continuity == 'fail' else 2)
             print('rollback pass')
         else:

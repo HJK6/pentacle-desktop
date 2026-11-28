@@ -131,9 +131,10 @@ function currentOrigin(status, port) {
     return status.TCP[publicPort]?.HTTPS === true && url.pathname === '/' && !url.username && !url.password && !url.search && !url.hash ? url.origin : null;
   } catch (_) { return null; }
 }
+class ObservedContinuityFailure extends Error {}
 async function captureCurrent(io, daemonUrl, includeDesign = false) {
   const services = serviceProcesses(await io.processes());
-  if (!services) throw new Error('current service identity unavailable');
+  if (!services) throw new ObservedContinuityFailure('current service identity unavailable');
   const webPort = listenerPort(await io.listeners(services.web.pid));
   const parsed = new URL(daemonUrl);
   if (!['ws:', 'wss:'].includes(parsed.protocol)) throw new Error('daemon identity unavailable');
@@ -173,7 +174,7 @@ function createIO(config) {
   const https = require('node:https');
   const http = require('node:http');
   function command(program, args) {
-    return child.execFileSync(program, args, { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
+    return child.execFileSync(program, args, { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
   }
   function get(origin, route) {
     return new Promise((resolve, reject) => {
@@ -405,7 +406,7 @@ function loadPrivateInputs(configPath) {
   if (!profile || typeof profile !== 'object') throw new Error('private profile unavailable');
   return { config, profile };
 }
-class ProbeFailure extends Error { constructor(verdict) { super('probe failed'); this.verdict = verdict; } }
+class ProbeFailure extends Error { constructor(verdict, cause) { super('probe failed'); this.verdict = verdict; this.stderr = cause?.stderr; } }
 async function runProbe(argv, suppliedIO = null) {
   let phase = 'inputs';
   try {
@@ -421,7 +422,12 @@ async function runProbe(argv, suppliedIO = null) {
     if (baseline.ok !== true || baseline.live !== true || !/^[a-f0-9]{64}$/.test(baseline.web || '') ||
         !/^[a-f0-9]{64}$/.test(baseline.daemon || '') || !/^[a-f0-9]{40}$/.test(baseline.runtime_sha || '')) throw new Error('baseline unavailable');
     phase = 'priorServices';
-    const current = await captureCurrent(io, profile.chatStream.url);
+    let current;
+    try { current = await captureCurrent(io, profile.chatStream.url); }
+    catch (error) {
+      if (error instanceof ObservedContinuityFailure) return { ok: false, verdicts: { continuity: false } };
+      throw error;
+    }
     const matches = compareBaseline(baseline, current) && current.runtime_sha === baseline.runtime_sha;
     return { ok: matches, verdicts: { continuity: matches } };
   }
@@ -492,12 +498,12 @@ async function runProbe(argv, suppliedIO = null) {
   return { ...verdict, web: current.web, daemon: current.daemon, runtime_sha: current.runtime_sha, desktop_preimage,
     data_roots: { catalogRoot: catalog ? { content_sha256: catalog.sha256 } : {},
       designLibraryRoot: design ? { content_sha256: design } : {} } };
-  } catch (_) { throw new ProbeFailure(phase); }
+  } catch (error) { throw new ProbeFailure(phase, error); }
 }
 module.exports = { verifyAssets, compareBaseline, verifyBinding, expectedPublicConfig, assessPost, findDashboardSample, findDesignDigest, serviceProcesses, listenerPort, listenerHasPort, currentOrigin, captureCurrent, createIO, configFingerprint, publicationOwned, desktopPreimage, releaseTreeDigest, bridgeRange, loadPrivateInputs, runProbe, identityHeaders, checkUnauthorized };
 if (require.main === module) {
   runProbe(process.argv.slice(2)).then(result => {
     process.stdout.write(JSON.stringify(result) + '\n');
     if (!result.ok) process.exitCode = 1;
-  }).catch(error => { const key = error instanceof ProbeFailure ? error.verdict : 'probe'; process.stdout.write(JSON.stringify({ ok: false, verdicts: { [key]: false } }) + '\n'); process.exitCode = 1; });
+  }).catch(error => { if (process.argv[2] === 'continuity' && error.stderr) process.stderr.write(error.stderr); const key = error instanceof ProbeFailure ? error.verdict : 'probe'; process.stdout.write(JSON.stringify({ ok: false, verdicts: { [key]: false } }) + '\n'); process.exitCode = 1; });
 }
