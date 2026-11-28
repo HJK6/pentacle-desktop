@@ -41,3 +41,13 @@ test('welcome readiness waits for runtime identity without hiding a wrong identi
   assert.equal(welcomeReady({ type: 'welcome', runtime_sha: 'b'.repeat(40) }), true);
   assert.equal(welcomeReady({ type: 'other', runtime_sha: 'a'.repeat(40) }), false);
 });
+
+test('desktop compatibility requires overlapping valid client and welcome ranges', () => {
+  const { rangesOverlap } = require('./desktop-gate.cjs');
+  const client = { min_protocol_version: 2, max_protocol_version: 2 };
+  assert.equal(rangesOverlap(client, { min_protocol_version: 2, max_protocol_version: 2 }), true);
+  assert.equal(rangesOverlap(client, { min_protocol_version: 3, max_protocol_version: 3 }), false);
+  assert.equal(rangesOverlap({ min_protocol_version: 2, max_protocol_version: 3 }, { min_protocol_version: 3, max_protocol_version: 4 }), true);
+  assert.equal(rangesOverlap({ min_protocol_version: 3, max_protocol_version: 2 }, { min_protocol_version: 2, max_protocol_version: 2 }), false);
+  assert.equal(rangesOverlap(client, { min_protocol_version: 0, max_protocol_version: 2 }), false);
+});
