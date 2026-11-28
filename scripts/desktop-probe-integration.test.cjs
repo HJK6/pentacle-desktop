@@ -29,6 +29,11 @@ test('releaseIdentity reads the real built client range and checks live host hea
 test('real built host health reports the desktop client range without daemon schema', async t => {
   const root = path.join(__dirname, '..');
   const metadata = JSON.parse(fs.readFileSync(path.join(root, 'renderer/dist/web/build-commit.json')));
+  const source = fs.readFileSync(path.join(root, 'main/chat_stream_client.js'), 'utf8');
+  const literal = source.match(/const DESKTOP_PROTOCOL_RANGE = \{ min: (\d+), max: (\d+) \};/);
+  assert.ok(literal);
+  assert.equal(metadata.min_protocol_version, Number(literal[1]));
+  assert.equal(metadata.max_protocol_version, Number(literal[2]));
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-health-real-'));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const profile = path.join(scratch, 'profile.js');
