@@ -7,19 +7,23 @@ const { validFixtureEnv, validWelcome } = require('./desktop-gate.cjs');
 test('fixture placement and environment fail closed', () => {
   const parent = fs.mkdtempSync(path.join(__dirname, 'gate-env-'));
   try {
-    const root = path.join(parent, 'isolated'), home = path.join(root, 'home'), tmp = path.join(root, 'tmp');
-    fs.mkdirSync(root, { mode: 0o700 }); fs.mkdirSync(home, { mode: 0o700 }); fs.mkdirSync(tmp, { mode: 0o700 }); fs.mkdirSync(path.join(parent, 'browsers'));
+    const root = path.join(parent, 'isolated'), home = path.join(root, 'home'), tmp = path.join(root, 'tmp'), runtime = path.join(root, 'runtime');
+    fs.mkdirSync(root, { mode: 0o700 }); fs.mkdirSync(home, { mode: 0o700 }); fs.mkdirSync(tmp, { mode: 0o700 }); fs.mkdirSync(runtime, { mode: 0o700 }); fs.mkdirSync(path.join(parent, 'browsers'));
     const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_TEMP: parent,
-      DESKTOP_FIXTURE_ROOT: root, HOME: home, TMPDIR: tmp, TMUX_TMPDIR: tmp,
+      DESKTOP_FIXTURE_ROOT: root, HOME: home, TMPDIR: tmp, TMUX_TMPDIR: tmp, PENTACLE_RUNTIME_DIR: runtime,
       XDG_CONFIG_HOME: path.join(home, '.config'), PLAYWRIGHT_BROWSERS_PATH: path.join(parent, 'browsers'), PATH: '/usr/bin' };
     assert.equal(validFixtureEnv(env), true);
     const runnerAlias = path.join(parent, 'runner-link'); fs.symlinkSync(parent, runnerAlias, 'dir');
     const aliasRoot = path.join(runnerAlias, 'isolated');
-    assert.equal(validFixtureEnv({ ...env, RUNNER_TEMP: runnerAlias, DESKTOP_FIXTURE_ROOT: aliasRoot, HOME: path.join(aliasRoot, 'home'), TMPDIR: path.join(aliasRoot, 'tmp'), TMUX_TMPDIR: path.join(aliasRoot, 'tmp'), XDG_CONFIG_HOME: path.join(aliasRoot, 'home', '.config'), PLAYWRIGHT_BROWSERS_PATH: path.join(runnerAlias, 'browsers') }), true);
+    assert.equal(validFixtureEnv({ ...env, RUNNER_TEMP: runnerAlias, DESKTOP_FIXTURE_ROOT: aliasRoot, HOME: path.join(aliasRoot, 'home'), PENTACLE_RUNTIME_DIR: path.join(aliasRoot, 'runtime'), TMPDIR: path.join(aliasRoot, 'tmp'), TMUX_TMPDIR: path.join(aliasRoot, 'tmp'), XDG_CONFIG_HOME: path.join(aliasRoot, 'home', '.config'), PLAYWRIGHT_BROWSERS_PATH: path.join(runnerAlias, 'browsers') }), true);
     assert.equal(validFixtureEnv({ ...env, GITHUB_ACTIONS: 'false' }), false);
     assert.equal(validFixtureEnv({ ...env, RUNNER_ENVIRONMENT: 'self-hosted' }), false);
     assert.equal(validFixtureEnv({ ...env, PENTACLE_DAEMON_PROGRESS_PATH: 'fixture' }), false);
     assert.equal(validFixtureEnv({ ...env, TMPDIR: parent, TMUX_TMPDIR: parent }), false);
+    assert.equal(validFixtureEnv({ ...env, PENTACLE_RUNTIME_DIR: parent }), false);
+    assert.equal(validFixtureEnv({ ...env, PENTACLE_RUNTIME_DIR: undefined }), false);
+    const runtimeAlias = path.join(root, 'runtime-link'); fs.symlinkSync(runtime, runtimeAlias, 'dir');
+    assert.equal(validFixtureEnv({ ...env, PENTACLE_RUNTIME_DIR: runtimeAlias }), false);
     fs.chmodSync(tmp, 0o755); assert.equal(validFixtureEnv(env), false); fs.chmodSync(tmp, 0o700);
     const alias = path.join(root, 'alias'); fs.symlinkSync(tmp, alias, 'dir');
     assert.equal(validFixtureEnv({ ...env, TMPDIR: alias, TMUX_TMPDIR: alias }), false);

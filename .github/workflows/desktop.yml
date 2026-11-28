@@ -26,8 +26,8 @@ jobs:
           python-version: '3.13'
       - name: Prepare isolated test directories
         run: |
-          mkdir -p "$RUNNER_TEMP/desktop-unit/home" "$RUNNER_TEMP/desktop-unit/tmp"
-          chmod 700 "$RUNNER_TEMP/desktop-unit" "$RUNNER_TEMP/desktop-unit/home" "$RUNNER_TEMP/desktop-unit/tmp"
+          mkdir -p "$RUNNER_TEMP/desktop-unit/home" "$RUNNER_TEMP/desktop-unit/tmp" "$RUNNER_TEMP/desktop-unit/runtime"
+          chmod 700 "$RUNNER_TEMP/desktop-unit" "$RUNNER_TEMP/desktop-unit/home" "$RUNNER_TEMP/desktop-unit/tmp" "$RUNNER_TEMP/desktop-unit/runtime"
       - name: Read pinned daemon for differential tests
         id: unit_pin
         run: node -e 'const p=require("./config/pentacle-daemon-pin.json"); if(p.repository!=="HJK6/pentacle" || !/^[a-f0-9]{40}$/.test(p.commit)) process.exit(1); console.log("commit="+p.commit)' >> "$GITHUB_OUTPUT"
@@ -57,16 +57,16 @@ jobs:
       - name: Copied unit tests
         run: |
           env -i PATH="$PATH" HOME="$RUNNER_TEMP/desktop-unit/home" TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" \
-            TMUX_TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" XDG_CONFIG_HOME="$RUNNER_TEMP/desktop-unit/home/.config" \
+            TMUX_TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" PENTACLE_RUNTIME_DIR="$RUNNER_TEMP/desktop-unit/runtime" XDG_CONFIG_HOME="$RUNNER_TEMP/desktop-unit/home/.config" \
             PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/desktop-browsers" PYTHONPATH="$GITHUB_WORKSPACE/daemon-oracle/services/chat-stream-v2:$GITHUB_WORKSPACE/daemon-oracle/services" CI=true npm test
-      - run: node --test test/desktop_config.test.js
+      - run: env -i PATH="$PATH" HOME="$RUNNER_TEMP/desktop-unit/home" TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" PENTACLE_RUNTIME_DIR="$RUNNER_TEMP/desktop-unit/runtime" node --test test/desktop_config.test.js test/desktop_version_states.test.js
       - name: Off-machine release rehearsal
         run: |
           env -i PATH="$PATH" HOME="$RUNNER_TEMP/desktop-unit/home" TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" \
-            TMUX_TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            TMUX_TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" PENTACLE_RUNTIME_DIR="$RUNNER_TEMP/desktop-unit/runtime" GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
             DESKTOP_REHEARSAL_REPO="$GITHUB_WORKSPACE" python3 scripts/desktop-release-test.py
-      - run: node --test scripts/desktop-probe.test.cjs
-      - run: node --test test/e2e/desktop-gate.test.cjs
+      - run: env -i PATH="$PATH" HOME="$RUNNER_TEMP/desktop-unit/home" TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" PENTACLE_RUNTIME_DIR="$RUNNER_TEMP/desktop-unit/runtime" node --test scripts/desktop-probe.test.cjs
+      - run: env -i PATH="$PATH" HOME="$RUNNER_TEMP/desktop-unit/home" TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" PENTACLE_RUNTIME_DIR="$RUNNER_TEMP/desktop-unit/runtime" node --test test/e2e/desktop-gate.test.cjs
   desktop-gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -107,9 +107,9 @@ jobs:
         working-directory: desktop
         run: |
           isolated="$RUNNER_TEMP/desktop-fixture"
-          mkdir -p "$isolated/home" "$isolated/tmp"
-          chmod 700 "$isolated" "$isolated/home" "$isolated/tmp"
-          env -i PATH="$PATH" HOME="$isolated/home" TMPDIR="$isolated/tmp" TMUX_TMPDIR="$isolated/tmp" \
+          mkdir -p "$isolated/home" "$isolated/tmp" "$isolated/runtime"
+          chmod 700 "$isolated" "$isolated/home" "$isolated/tmp" "$isolated/runtime"
+          env -i PATH="$PATH" HOME="$isolated/home" TMPDIR="$isolated/tmp" TMUX_TMPDIR="$isolated/tmp" PENTACLE_RUNTIME_DIR="$isolated/runtime" \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" DESKTOP_FIXTURE_ROOT="$isolated" \
             XDG_CONFIG_HOME="$isolated/home/.config" PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/desktop-browsers" \
             node test/e2e/desktop-gate.cjs "$GITHUB_WORKSPACE/daemon"

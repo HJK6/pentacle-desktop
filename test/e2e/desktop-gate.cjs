@@ -16,16 +16,16 @@ const assert = (condition, message) => { if (!condition) throw new GateError(mes
 
 function validFixtureEnv(env) {
   const allowed = new Set(['PATH', 'HOME', 'TMPDIR', 'TMUX_TMPDIR', 'XDG_CONFIG_HOME',
-    'PLAYWRIGHT_BROWSERS_PATH', 'GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'RUNNER_TEMP', 'DESKTOP_FIXTURE_ROOT']);
+    'PENTACLE_RUNTIME_DIR', 'PLAYWRIGHT_BROWSERS_PATH', 'GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'RUNNER_TEMP', 'DESKTOP_FIXTURE_ROOT']);
   if (Object.keys(env).some(key => !allowed.has(key)) || env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || !env.PATH) return false;
   try {
     const runner = fs.realpathSync(env.RUNNER_TEMP), root = fs.realpathSync(env.DESKTOP_FIXTURE_ROOT);
-    const home = fs.realpathSync(env.HOME), tmp = fs.realpathSync(env.TMPDIR);
-    if ([env.DESKTOP_FIXTURE_ROOT, env.HOME, env.TMPDIR].some(dir => fs.lstatSync(dir).isSymbolicLink())) return false;
-    if (!root.startsWith(runner + path.sep) || home !== path.join(root, 'home') || tmp !== path.join(root, 'tmp') ||
+    const home = fs.realpathSync(env.HOME), tmp = fs.realpathSync(env.TMPDIR), runtime = fs.realpathSync(env.PENTACLE_RUNTIME_DIR);
+    if ([env.DESKTOP_FIXTURE_ROOT, env.HOME, env.TMPDIR, env.PENTACLE_RUNTIME_DIR].some(dir => fs.lstatSync(dir).isSymbolicLink())) return false;
+    if (!root.startsWith(runner + path.sep) || home !== path.join(root, 'home') || tmp !== path.join(root, 'tmp') || runtime !== path.join(root, 'runtime') ||
         env.TMUX_TMPDIR !== env.TMPDIR || path.resolve(env.XDG_CONFIG_HOME) !== path.join(path.resolve(env.HOME), '.config') ||
         !fs.realpathSync(env.PLAYWRIGHT_BROWSERS_PATH).startsWith(runner + path.sep)) return false;
-    for (const dir of [root, home, tmp]) {
+    for (const dir of [root, home, tmp, runtime]) {
       const info = fs.lstatSync(dir);
       if (info.isSymbolicLink() || !info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) return false;
     }

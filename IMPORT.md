@@ -1,8 +1,29 @@
-# Provisional import
+# Desktop import
 
-Source: `d94288a3fdc98f2792fdac78e419fae7f1477b64`. Not a final import; wave 1 and harness repair are pending.
+Source: `1947f148add589aec3ec563973adfae0958401de`, including desktop wave 1 (PR 789), lane-read fixes (PRs 756, 757, 777 and 785), and harness repair/C2 fixture isolation (PR 741, `2cf9cfe2`). The daemon pin is the independently reported serving commit `e1fe850750d62dacd25a1bb11a717b1742feff9a`; C2 is present at that pin.
 
 ## Mapping
+
+- `test/fixtures/model_library.cjs` → `test/fixtures/model_library.cjs`
+
+- `lib/forge_routes.cjs` → `lib/forge_routes.cjs`
+- `renderer/next/dashboard_choices.js` → `renderer/next/dashboard_choices.js`
+- `renderer/next/dashboard_home.js` → `renderer/next/dashboard_home.js`
+- `renderer/next/forge-embed-entry.js` → `renderer/next/forge-embed-entry.js`
+- `renderer/next/forge-embed.html` → `renderer/next/forge-embed.html`
+- `renderer/next/forge_catalog.js` → `renderer/next/forge_catalog.js`
+- `renderer/next/forge_details.js` → `renderer/next/forge_details.js`
+- `renderer/next/forge_label.js` → `renderer/next/forge_label.js`
+- `renderer/next/forge_location.js` → `renderer/next/forge_location.js`
+- `renderer/next/forge_model.js` → `renderer/next/forge_model.js`
+- `renderer/next/forge_viewer.js` → `renderer/next/forge_viewer.js`
+- `test/next_forge_controls.test.js` → `test/next_forge_controls.test.js`
+- `test/next_forge_details.test.js` → `test/next_forge_details.test.js`
+- `test/next_forge_home.test.js` → `test/next_forge_home.test.js`
+- `test/next_forge_layout.test.js` → `test/next_forge_layout.test.js`
+- `test/next_forge_refresh.test.js` → `test/next_forge_refresh.test.js`
+- `test/next_forge_routes.test.js` → `test/next_forge_routes.test.js`
+- `test/desktop_version_states.test.js` → `test/desktop_version_states.test.js`
 
 - `config-loader.js` → `config-loader.js`
 - `lib/design_frame.cjs` → `lib/design_frame.cjs`
@@ -233,11 +254,11 @@ Source: `d94288a3fdc98f2792fdac78e419fae7f1477b64`. Not a final import; wave 1 a
 - `test/e2e/lib/closed_chat_scenario.js` → `test/e2e/lib/closed_chat_scenario.js`
 - `renderer/chat_v3.css` → `renderer/chat_v3.css`
 
-## Provisional adaptations and omissions
+## Adaptations and omissions
 
 - Host adaptation: direct startup requires desktop private config and validates it before listening; root redirects to the new web and legacy routes are refused. The host exposes the same validator for upgrade put-back.
 - Package and lock wiring omit unused dependencies and retain the copied build and unit-test tool versions.
-- Build wiring is limited to next. Metadata temporarily reports the current provisional 2–2 client range; bind to the wave 1 bridge literal after final source selection.
+- Build wiring is limited to next. Metadata reads the range literal from the copied desktop bridge and fails closed if it is missing.
 - `test/web_cc.test.js` uses synthetic host identifiers. `test/web_auth_tailscale.test.js` computes boundary inputs from the RFC 6598 shared address space prefix, held as `RFC6598_PREFIX`, and the published tailnet IPv6 prefix, held as `TAILNET_IPV6_PREFIX`; synthetic values were checked locally against fleet device addresses. The focused server-free predicate test fails with either boundary deliberately broken and passes on copied code; receipts are `provisional-ipv4-boundary-red.log`, `provisional-ipv6-boundary-red.log` and `provisional-dual-boundary-green.log` in the lane evidence directory. Full hosted test execution is pending.
 - The copied design, routing and authentication tests compute synthetic private-boundary inputs from the public prefix constants or use documentation addresses; none of the checked values matches a fleet device.
 - The browser-policy unit test audits the desktop gate instead of the legacy harness inventory; the shared Chrome helper controls remain.
@@ -275,4 +296,6 @@ The next-only build test replaces assertions about the removed legacy bundle wit
 
 The identity-host test expects the authorized root redirect to the new web while retaining its identity-rejection assertions.
 
-The desktop gate compares the observed welcome range with the desktop build range as well as checking the connected seeded snapshot. The provisional build range is replaced by the wave-1 bridge literal at final import.
+The desktop gate compares the observed welcome range with the desktop build range as well as checking the connected seeded snapshot. The build range is read from the copied wave-1 bridge literal.
+
+The Forge route test computes a synthetic identity from the public tailnet IPv6 prefix `TAILNET_IPV6_PREFIX` and the previously non-collision-checked offset; its host journey runs only in hosted CI. The fixture model library is imported for the Forge unit tests. Hosted unit and gate jobs isolate both HOME and the runtime record directory; the gate rejects an absent, aliased or misplaced runtime directory.
