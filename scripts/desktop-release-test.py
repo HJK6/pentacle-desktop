@@ -554,22 +554,23 @@ p.write_text(json.dumps(s))
         self.assert_rollback_fault_logged('fail_listener_verify', 'listener_verify', 75, 'fixture listener verification failed')
 
     def assert_filesystem_fault_logged(self, operation, step):
-        import importlib.util
-        from unittest import mock
         self.assertEqual(self.run_release('install').returncode, 0)
-        spec=importlib.util.spec_from_file_location('desktop_release_fault', SCRIPT); module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-        config,_=module.load_config(str(self.config), for_rollback=True)
-        target=self.root/'desktop.plist'
-        original=pathlib.Path.unlink
-        def unlink(path, *args, **kwargs):
-            if path == target: raise PermissionError('fixture plist removal failed')
-            return original(path,*args,**kwargs)
-        patcher=mock.patch.object(pathlib.Path, 'unlink', unlink) if operation == 'plist' else mock.patch.object(shutil, 'rmtree', side_effect=PermissionError('fixture release removal failed'))
-        try:
-            with mock.patch.dict(os.environ, self.env), patcher:
-                with self.assertRaisesRegex(module.ReleaseError, step): module.rollback_first(str(self.config), config)
-        finally:
-            if getattr(module, '_rollback_journal_fd', None) is not None: os.close(module._rollback_journal_fd); module._rollback_journal_fd=None
+        harness = r"""
+import json, pathlib, runpy, shutil, sys
+from unittest import mock
+script, config, operation = sys.argv[1:]
+target = pathlib.Path(json.loads(pathlib.Path(config).read_text())['plist'])
+original = pathlib.Path.unlink
+def unlink(path, *args, **kwargs):
+    if path == target: raise PermissionError('fixture plist removal failed')
+    return original(path, *args, **kwargs)
+patcher = mock.patch.object(pathlib.Path, 'unlink', unlink) if operation == 'plist' else mock.patch.object(shutil, 'rmtree', side_effect=PermissionError('fixture release removal failed'))
+sys.argv = [script, 'rollback', config]
+with patcher: runpy.run_path(script, run_name='__main__')
+"""
+        result=subprocess.run([sys.executable, '-c', harness, str(SCRIPT), str(self.config), operation],
+                              env=self.env, cwd=self.repo, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0); self.assertIn(step, result.stderr)
         rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
         self.assertTrue(any(row.get('step') == step and row.get('exit_status') == 1 and 'fixture' in row.get('stderr','') for row in rows))
 
