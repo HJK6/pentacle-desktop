@@ -251,12 +251,21 @@ test('release digest rejects an escaping symlink', () => {
   } finally { fs.rmSync(parent, { recursive: true, force: true }); }
 });
 
-test('health range is compared to the bridge literal, not the daemon pin', () => {
+test('built client range rejects missing, invalid or mismatched metadata', () => {
+  const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
   const { bridgeRange } = require('./desktop-probe.cjs');
-  assert.deepEqual(bridgeRange({ DESKTOP_PROTOCOL_RANGE: { min: 2, max: 2 } }), { min: 2, max: 2 });
-  assert.equal(bridgeRange({ DESKTOP_PROTOCOL_RANGE: { min: 3, max: 2 } }), null);
-  assert.equal(bridgeRange({ DESKTOP_PROTOCOL_RANGE: { min: 2, max: '2' } }), null);
-  assert.equal(bridgeRange({}), null);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-range-'));
+  try {
+    const dist = path.join(root, 'renderer/dist/web'); fs.mkdirSync(dist, { recursive: true });
+    const file = path.join(dist, 'build-commit.json'), bridge = { init() {} }, sha = 'a'.repeat(40);
+    const metadata = { schema_version: 1, build_commit: sha, min_protocol_version: 2, max_protocol_version: 2 };
+    const check = value => { fs.writeFileSync(file, JSON.stringify(value)); return bridgeRange(bridge, root, sha); };
+    assert.deepEqual(check(metadata), { min: 2, max: 2 });
+    assert.equal(check({ ...metadata, min_protocol_version: 3 }), null);
+    assert.equal(check({ ...metadata, max_protocol_version: '2' }), null);
+    assert.equal(check({ ...metadata, build_commit: 'b'.repeat(40) }), null);
+    fs.unlinkSync(file); assert.equal(bridgeRange(bridge, root, sha), null);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('private probe inputs require private data-only profile and permissions', () => {
@@ -301,7 +310,8 @@ test('post readback checks every surface without exposing paths or data', async 
     fs.writeFileSync(path.join(catalogRoot, 'v1', 'web', 'sample.js'), 'sample');
     const release = path.join(config.release_root, sha), app = path.join(release, 'app');
     for (const dir of ['main', 'server', 'config', 'renderer/dist/web/next']) fs.mkdirSync(path.join(app, dir), { recursive: true });
-    fs.writeFileSync(path.join(app, 'main/chat_stream_client.js'), 'module.exports={DESKTOP_PROTOCOL_RANGE:{min:2,max:2}};');
+    fs.writeFileSync(path.join(app, 'main/chat_stream_client.js'), 'module.exports={init(){}};');
+    fs.writeFileSync(path.join(app, 'renderer/dist/web/build-commit.json'), JSON.stringify({ schema_version: 1, build_commit: sha, min_protocol_version: 2, max_protocol_version: 2 }));
     fs.writeFileSync(path.join(app, 'server/private_dashboards.js'), 'module.exports={catalogAllowlist:c=>new Map([["web/sample.js",c.expected]])};');
     fs.writeFileSync(path.join(app, 'server/designs.js'), 'module.exports={createDesignRoutes:()=>({handle:(q,r)=>r.writeHead(200).end(Buffer.from(JSON.stringify({projects:[{id:"fixture"}]})))})};');
     fs.writeFileSync(path.join(app, 'config/pentacle-daemon-pin.json'), JSON.stringify({ repository: 'HJK6/pentacle', commit: runtime }));

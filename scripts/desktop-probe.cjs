@@ -376,10 +376,16 @@ function releaseTreeDigest(directory) {
   visit(root);
   return hash.digest('hex');
 }
-function bridgeRange(bridge) {
-  const range = bridge?.DESKTOP_PROTOCOL_RANGE;
-  return Number.isInteger(range?.min) && Number.isInteger(range?.max) && range.min > 0 && range.min <= range.max
-    ? { min: range.min, max: range.max } : null;
+function bridgeRange(bridge, release, expectedSha = null) {
+  if (!bridge || typeof bridge.init !== 'function') return null;
+  try {
+    const metadata = JSON.parse(fs.readFileSync(path.join(release, 'renderer/dist/web/build-commit.json'), 'utf8'));
+    const min = metadata.min_protocol_version, max = metadata.max_protocol_version;
+    if (metadata.schema_version !== 1 || !/^[a-f0-9]{40}$/.test(metadata.build_commit || '') ||
+        (expectedSha && metadata.build_commit !== expectedSha) || !Number.isInteger(min) || !Number.isInteger(max) ||
+        min < 1 || min > max) return null;
+    return { min, max };
+  } catch (_) { return null; }
 }
 function loadPrivateInputs(configPath) {
   function privateFile(file) {
@@ -431,7 +437,7 @@ async function runProbe(argv, suppliedIO = null) {
   if (state.sha !== argv[3] || state.phase !== 'active') throw new Error('release unavailable');
   const release = path.join(config.release_root, state.sha, 'app');
   const bridge = require(path.join(release, 'main/chat_stream_client.js'));
-  const range = bridgeRange(bridge);
+  const range = bridgeRange(bridge, release, state.sha);
   const pin = JSON.parse(fs.readFileSync(path.join(release, 'config/pentacle-daemon-pin.json'), 'utf8'));
   if (!range || pin.repository !== 'HJK6/pentacle' || !/^[a-f0-9]{40}$/.test(pin.commit || '')) throw new Error('release identity unavailable');
   phase = 'authorized';

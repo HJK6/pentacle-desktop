@@ -71,13 +71,13 @@ function freezeWebDist(distDir) {
     const metadata = JSON.parse(files.get('build-commit.json').toString());
     if (metadata.schema_version === 1 && /^[0-9a-f]{40}$/.test(metadata.build_commit)) buildCommit = metadata.build_commit;
     if (metadata.schema_version === 1
-        && Number.isInteger(metadata.daemon_schema_version) && metadata.daemon_schema_version > 0
         && Number.isInteger(metadata.protocol_version) && metadata.protocol_version > 0
         && Number.isInteger(metadata.min_protocol_version) && metadata.min_protocol_version > 0
         && Number.isInteger(metadata.max_protocol_version)
         && metadata.min_protocol_version <= metadata.protocol_version
         && metadata.protocol_version <= metadata.max_protocol_version) {
-      daemonSchemaVersion = metadata.daemon_schema_version;
+      daemonSchemaVersion = Number.isInteger(metadata.daemon_schema_version) && metadata.daemon_schema_version > 0
+        ? metadata.daemon_schema_version : null;
       protocolVersion = metadata.protocol_version;
       minProtocolVersion = metadata.min_protocol_version;
       maxProtocolVersion = metadata.max_protocol_version;
