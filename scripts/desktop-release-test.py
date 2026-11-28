@@ -75,6 +75,10 @@ if name == 'launchctl':
      child.terminate(); sys.exit(9)
   else: sys.exit(9)
  if a[0] == 'bootout':
+  if s.get('bootout_113_absent'):
+   s['job']=False; p.write_text(json.dumps(s)); print('fixture already absent',file=sys.stderr); sys.exit(113)
+  if s.get('bootout_113_present'):
+   print('fixture still present',file=sys.stderr); sys.exit(113)
   label=a[-1].rsplit('/',1)[-1]; s.setdefault('mutations',[]).append(['launchctl','bootout',label])
   if label == 'foreign.example': s['foreign']['job']=False
   elif label == 'example.desktop':
@@ -93,6 +97,8 @@ elif name == 'tailscale':
    tcp['12345']={'HTTPS': True}; web['example.com:12345']={'Handlers': {'/': {'Proxy': s.get('target')}}}
   print(json.dumps({'TCP': tcp, 'Web': web})); sys.exit(0)
  port=next((item.split('=',1)[1] for item in a if item.startswith('--https=')),None)
+ if a[-1]=='off' and s.get('fail_publication_remove'):
+  print('fixture publication removal failed',file=sys.stderr); sys.exit(71)
  s.setdefault('mutations',[]).append(['tailscale','off' if a[-1]=='off' else 'serve',port])
  if port == '23456':
   s['foreign']['mapping']=a[-1]!='off'; p.write_text(json.dumps(s)); sys.exit(0)
@@ -470,9 +476,40 @@ p.write_text(json.dumps(s))
         self.assertEqual(self.run_release('install').returncode, 0)
         (self.root/'profile').unlink(); (self.root/'credential').unlink()
         result = self.run_release('rollback')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('continuity_unproven', result.stderr)
         self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
         self.assertFalse((self.root/'desktop.plist').exists()); self.assertFalse((self.root/'releases').exists())
+        records = [json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step') == 'continuity' and row.get('verdict') == 'continuity_unproven' for row in records))
+
+    def test_rollback_publication_fault_records_step_status_and_stderr(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        state=self.read_state(); state['fail_publication_remove']=True; self.state.write_text(json.dumps(state))
+        result=self.run_release('rollback')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('publication_remove', result.stderr)
+        records=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step') == 'publication_remove' and row.get('exit_status') == 71 and 'fixture publication removal failed' in row.get('stderr','') for row in records))
+
+    def test_rollback_113_with_absent_job_finishes_desktop_cleanup(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        state=self.read_state(); state['bootout_113_absent']=True; self.state.write_text(json.dumps(state))
+        result=self.run_release('rollback')
+        self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
+        self.assertFalse((self.root/'desktop.plist').exists()); self.assertFalse((self.root/'releases').exists())
+        records=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step') == 'job_remove' and row.get('exit_status') == 113 and 'fixture already absent' in row.get('stderr','') for row in records))
+        self.assertIn(result.returncode, (0, 2))
+
+    def test_rollback_113_with_present_job_reports_failure(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        state=self.read_state(); state['bootout_113_present']=True; self.state.write_text(json.dumps(state))
+        result=self.run_release('rollback')
+        self.assertNotEqual(result.returncode, 0); self.assertTrue(self.read_state()['job'])
+        self.assertIn('job_remove', result.stderr)
+        records=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step') == 'job_remove' and row.get('exit_status') == 113 and 'fixture still present' in row.get('stderr','') for row in records))
 
     def test_profile_credential_symlink_is_refused_before_activation(self):
         link = self.root/'credential-link'; link.symlink_to(self.root/'credential')
