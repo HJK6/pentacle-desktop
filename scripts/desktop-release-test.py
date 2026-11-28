@@ -572,10 +572,17 @@ p.write_text(json.dumps(s))
         self.assert_filesystem_fault_logged('release', 'release_remove')
 
     def test_rollback_started_from_release_uses_caller_checker_after_cleanup(self):
+        scripts=self.repo/'scripts'; scripts.mkdir()
+        shutil.copyfile(SCRIPT, scripts/'desktop-release.py')
+        (scripts/'desktop-probe.cjs').write_text('import json\nprint(json.dumps({"ok": True, "verdicts": {"continuity": True}}))\n')
+        subprocess.run(['git', 'add', 'scripts'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'caller checker fixture'], cwd=self.repo, check=True)
+        self.sha=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        receipt=self.root/'before-receipt.json'; receipt.write_text('{}'); receipt.chmod(0o600)
         self.assertEqual(self.run_release('install').returncode, 0)
         released = self.root/'releases'/self.sha/'app/scripts/desktop-release.py'
         self.assertTrue(released.is_file())
-        result = subprocess.run([sys.executable, str(released), 'rollback', str(self.config), str(self.repo)],
+        result = subprocess.run([sys.executable, str(released), 'rollback', str(self.config)],
                                 env=self.env, cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('rollback pass', result.stdout)
