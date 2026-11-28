@@ -1,0 +1,101 @@
+name: Desktop checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  unit-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Prepare isolated test directories
+        run: |
+          mkdir -p "$RUNNER_TEMP/desktop-unit/home" "$RUNNER_TEMP/desktop-unit/tmp"
+          chmod 700 "$RUNNER_TEMP/desktop-unit" "$RUNNER_TEMP/desktop-unit/home" "$RUNNER_TEMP/desktop-unit/tmp"
+      - name: Verify vendored chat-core pin
+        run: node -e 'const c=require("node:child_process"),p=require("./config/pentacle-chat-core-pin.json"); const t=c.execFileSync("git",["rev-parse","HEAD:pentacle-chat-core"],{encoding:"utf8"}).trim(); if(p.schema!==2 || p.representation!=="vendored_tree" || p.path!=="pentacle-chat-core" || !/^[a-f0-9]{40}$/.test(p.tree) || t!==p.tree) process.exit(1);'
+      - name: Public residue guard
+        run: |
+          python3 scripts/check_public_residue.py > "$RUNNER_TEMP/residue.json"
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["passed"] and r["unexcepted_match_count"] == 0 and r["fixture_hits"] == {"test/web_auth_tailscale.test.js": 1}' "$RUNNER_TEMP/residue.json"
+      - run: npm ci --ignore-scripts
+      - run: npm run build:web
+      - run: npx playwright install --with-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/desktop-browsers
+      - run: sudo apt-get install -y --no-install-recommends lsof tmux
+      - name: Copied unit tests
+        run: |
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/desktop-unit/home" TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" \
+            TMUX_TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" XDG_CONFIG_HOME="$RUNNER_TEMP/desktop-unit/home/.config" \
+            PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/desktop-browsers" CI=true npm test
+      - run: node --test test/desktop_config.test.js
+      - name: Off-machine release rehearsal
+        run: |
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/desktop-unit/home" TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" \
+            TMUX_TMPDIR="$RUNNER_TEMP/desktop-unit/tmp" GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            DESKTOP_REHEARSAL_REPO="$GITHUB_WORKSPACE" python3 scripts/desktop-release-test.py
+      - run: node --test scripts/desktop-probe.test.cjs
+      - run: node --test test/e2e/desktop-gate.test.cjs
+  desktop-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Read pinned daemon
+        id: pin
+        working-directory: desktop
+        run: node -e 'const p=require("./config/pentacle-daemon-pin.json"); if(p.repository!=="HJK6/pentacle" || !/^[a-f0-9]{40}$/.test(p.commit)) process.exit(1); console.log("commit="+p.commit)' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: HJK6/pentacle
+          ref: ${{ steps.pin.outputs.commit }}
+          path: daemon
+          persist-credentials: false
+      - name: Install fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux
+          python3 -m pip install -r daemon/services/chat-stream-v2/requirements.txt
+      - name: Install desktop dependencies and build
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build:web
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/desktop-browsers" npx playwright install --with-deps chromium
+      - name: Desktop gate
+        working-directory: desktop
+        run: |
+          isolated="$RUNNER_TEMP/desktop-fixture"
+          mkdir -p "$isolated/home" "$isolated/tmp"
+          chmod 700 "$isolated" "$isolated/home" "$isolated/tmp"
+          env -i PATH="$PATH" HOME="$isolated/home" TMPDIR="$isolated/tmp" TMUX_TMPDIR="$isolated/tmp" \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" DESKTOP_FIXTURE_ROOT="$isolated" \
+            XDG_CONFIG_HOME="$isolated/home/.config" PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/desktop-browsers" \
+            node test/e2e/desktop-gate.cjs "$GITHUB_WORKSPACE/daemon"

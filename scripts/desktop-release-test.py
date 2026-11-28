@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Exercise release collision, install, failure and put-back with inert tools."""
+import json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, unittest
+
+SCRIPT = pathlib.Path(os.environ.get('RELEASE_SCRIPT', str(pathlib.Path(__file__).with_name('desktop-release.py'))))
+
+class ReleaseRehearsal(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir()))
+        self.root = pathlib.Path(self.temp.name)
+        validator = self.root/'fixture-validator.py'
+        validator.write_text('import json, os, pathlib, re, sys\ntry:\n c=json.loads(pathlib.Path(os.environ[\"PENTACLE_DESKTOP_CONFIG\"]).read_text()); source=pathlib.Path(c[\"profile\"]).read_text(); match=re.fullmatch(r\"module\\.exports = ([\\s\\S]*);\\s*\", source); profile=json.loads(match.group(1)); assert profile[\"chatStream\"][\"tokenPath\"] == c[\"credential\"]; assert pathlib.Path(c[\"credential\"]).read_text()\nexcept Exception:\n sys.exit(1)\n')
+        self.state = self.root / 'state.json'
+        self.state.write_text(json.dumps({'job': False, 'mapping': False, 'fail_publish': False, 'foreign': {'job': True, 'mapping': True, 'listener': True}}))
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        tool = self.bin / 'standin'
+        tool.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+name=pathlib.Path(sys.argv[0]).name; a=sys.argv[1:]
+if name == 'npm':
+ p=pathlib.Path(sys.argv[0]).resolve().parent.parent/'state.json'; s=json.loads(p.read_text())
+ if a and a[0] == 'ci': s['npm_install_args']=a; p.write_text(json.dumps(s))
+ if s.get('fail_npm'):
+  s['npm_attempted']=True; p.write_text(json.dumps(s)); sys.exit(9)
+ if s.get('hold_npm'):
+  import time
+  s['hold_npm']=False; s['npm_started']=True; p.write_text(json.dumps(s)); time.sleep(2)
+ if s.get('inject_mapping'):
+  s['inject_mapping']=False; s['mapping']=True; s['target']='http://127.0.0.1:8080'; p.write_text(json.dumps(s))
+ if s.get('mutate_profile'):
+  target=pathlib.Path(s['profile_target']); target.write_text(target.read_text()+' '); s['mutate_profile']=False; p.write_text(json.dumps(s))
+ d=pathlib.Path.cwd()/'renderer/dist/web/next'; d.mkdir(parents=True,exist_ok=True); (d/'index.html').write_text('<!--PENTACLE_CONFIG-->')
+ import shutil
+ server=pathlib.Path.cwd()/'server'; server.mkdir(exist_ok=True)
+ shutil.copyfile(pathlib.Path(sys.argv[0]).resolve().parent.parent/'fixture-validator.py',server/'index.js')
+ if s.get('internal_hardlinks'):
+  first=pathlib.Path.cwd()/'linked-a'; second=pathlib.Path.cwd()/'linked-b'
+  if not first.exists(): first.write_text('fixture'); os.link(first,second)
+ sys.exit(0)
+p=pathlib.Path(os.environ['REHEARSAL_STATE']); s=json.loads(p.read_text())
+if name == 'lsof':
+ if s.get('real_listener'):
+  import subprocess
+  result=subprocess.run([s['real_lsof'],*a],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+  sys.stdout.buffer.write(result.stdout); sys.exit(result.returncode)
+ if s.get('foreign_listener'): print('456'); sys.exit(0)
+ if s['job']: print('123'); sys.exit(0)
+ sys.exit(1)
+if name == 'launchctl':
+ if a[0] == 'print':
+  if not s['job']: sys.exit(113)
+  print('path = '+s['plist']); print(s['program']); print('pid = '+str(s.get('pid',123))); sys.exit(0)
+ if a[0] == 'bootstrap':
+  if s.get('fail_bootstrap',0):
+   s['fail_bootstrap']-=1; p.write_text(json.dumps(s)); sys.exit(9)
+  import plistlib
+  contents=plistlib.loads(pathlib.Path(a[-1]).read_bytes()); label=contents['Label']
+  s.setdefault('mutations',[]).append(['launchctl','bootstrap',label])
+  if label == 'foreign.example': s['foreign']['job']=True
+  elif label == 'example.desktop':
+   s['job']=True; s['plist']=a[-1]; s['program']=contents['ProgramArguments'][1]
+   if s.get('real_listener'):
+    import subprocess,time
+    env=dict(os.environ,**contents.get('EnvironmentVariables',{}))
+    child=subprocess.Popen(contents['ProgramArguments'],cwd=contents['WorkingDirectory'],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    s['pid']=child.pid
+    for _ in range(150):
+     probe=subprocess.run([s['real_lsof'],'-nP','-iTCP:'+str(s['port']),'-sTCP:LISTEN','-t'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+     if str(child.pid).encode() in probe.stdout.split(): break
+     if child.poll() is not None: sys.exit(9)
+     time.sleep(.1)
+    else:
+     child.terminate(); sys.exit(9)
+  else: sys.exit(9)
+ if a[0] == 'bootout':
+  label=a[-1].rsplit('/',1)[-1]; s.setdefault('mutations',[]).append(['launchctl','bootout',label])
+  if label == 'foreign.example': s['foreign']['job']=False
+  elif label == 'example.desktop':
+   if s.get('real_listener'):
+    import signal
+    try: os.kill(s['pid'],signal.SIGTERM)
+    except ProcessLookupError: pass
+   s['job']=False
+  else: sys.exit(9)
+elif name == 'tailscale':
+ if a[:2] == ['serve','status']:
+  tcp={}; web={}
+  if s['foreign']['mapping']:
+   tcp['23456']={'HTTPS': True}; web['other.example:23456']={'Handlers': {'/': {'Proxy': 'http://127.0.0.1:8080'}}}
+  if s['mapping']:
+   tcp['12345']={'HTTPS': True}; web['example.com:12345']={'Handlers': {'/': {'Proxy': s.get('target')}}}
+  print(json.dumps({'TCP': tcp, 'Web': web})); sys.exit(0)
+ port=next((item.split('=',1)[1] for item in a if item.startswith('--https=')),None)
+ s.setdefault('mutations',[]).append(['tailscale','off' if a[-1]=='off' else 'serve',port])
+ if port == '23456':
+  s['foreign']['mapping']=a[-1]!='off'; p.write_text(json.dumps(s)); sys.exit(0)
+ if port != '12345': sys.exit(9)
+ if s['fail_publish'] and a[-1] != 'off':
+  s['publish_attempted']=True; p.write_text(json.dumps(s)); sys.exit(9)
+ s['mapping'] = a[-1] != 'off'
+ if s['mapping']: s['target'] = a[-1]
+elif name == 'npm': pass
+p.write_text(json.dumps(s))
+''')
+        tool.chmod(0o755)
+        for name in ('launchctl', 'tailscale', 'lsof', 'npm'):
+            (self.bin / name).symlink_to(tool)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'config', 'user.name', 'Fixture'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'fixture@example.com'], cwd=self.repo, check=True)
+        (self.repo / 'package.json').write_text('{}')
+        subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'fixture'], cwd=self.repo, check=True)
+        self.sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        (self.root/'credential').write_text('fixture'); (self.root/'credential').chmod(0o600)
+        self.catalog = self.root/'catalog'; self.design = self.root/'design'
+        self.catalog.mkdir(); self.design.mkdir()
+        (self.catalog/'sentinel').write_text('preserve')
+        profile = {'appName': 'Pentacle', 'features': {'chatUi': True}, 'hosts': {'local': {'kind': 'local'}}, 'agents': {},
+                   'dashboards': {'catalogRoot': str(self.catalog), 'designLibraryRoot': str(self.design)},
+                   'chatStream': {'url': 'ws://127.0.0.1:23456', 'tokenPath': str(self.root/'credential'), 'localHost': 'local', 'hosts': ['local']}}
+        (self.root/'profile').write_text('module.exports = '+json.dumps(profile)+';\n'); (self.root/'profile').chmod(0o600)
+        with socket.socket() as reservation:
+            reservation.bind(('127.0.0.1', 0))
+            self.port = reservation.getsockname()[1]
+        self.config = self.root / 'private.json'
+        self.config.write_text(json.dumps({'release_root': str(self.root/'releases'), 'plist': str(self.root/'desktop.plist'),
+            'label': 'example.desktop', 'bind': '127.0.0.1', 'port': self.port, 'https_port': 12345,
+            'identity': 'tailscale', 'allowed_login': 'user@example.com', 'origin': 'https://example.com:12345',
+            'profile': str(self.root/'profile'), 'credential': str(self.root/'credential'),
+            'launchctl': str(self.bin/'launchctl'), 'tailscale': str(self.bin/'tailscale'), 'lsof': str(self.bin/'lsof'),
+            'npm': str(self.bin/'npm'), 'node': sys.executable}))
+        self.config.chmod(0o600)
+        self.env = dict(os.environ, REHEARSAL_STATE=str(self.state))
+    def tearDown(self):
+        state = self.read_state()
+        if state.get('real_listener') and state.get('job'):
+            import signal
+            check = subprocess.run([state['real_lsof'], '-nP', '-iTCP:'+str(state['port']), '-sTCP:LISTEN', '-t'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if str(state['pid']).encode() in check.stdout.split():
+                try: os.killpg(state['pid'], signal.SIGTERM)
+                except ProcessLookupError: pass
+        self.assertEqual(self.read_state()['foreign'], {'job': True, 'mapping': True, 'listener': True})
+        for tool, operation, target in self.read_state().get('mutations', []):
+            self.assertEqual(target, 'example.desktop' if tool == 'launchctl' else '12345')
+        self.assertEqual((self.catalog/'sentinel').read_text(), 'preserve')
+        self.temp.cleanup()
+    def run_release(self, operation, sha=None):
+        args = [sys.executable, str(SCRIPT), operation, str(self.config)]
+        if operation == 'install': args += [str(self.repo), sha or self.sha]
+        return subprocess.run(args, env=self.env, capture_output=True, text=True)
+    def read_state(self): return json.loads(self.state.read_text())
+    def test_standins_model_foreign_service_mutations(self):
+        subprocess.run([str(self.bin/'launchctl'), 'bootout', 'gui/1/foreign.example'], env=self.env, check=True)
+        subprocess.run([str(self.bin/'tailscale'), 'serve', '--https=23456', 'off'], env=self.env, check=True)
+        state = self.read_state()
+        observed = state['foreign']
+        state['foreign'] = {'job': True, 'mapping': True, 'listener': True}; state['mutations'] = []
+        self.state.write_text(json.dumps(state))
+        self.assertEqual(observed, {'job': False, 'mapping': False, 'listener': True})
+
+    def test_install_and_put_back(self):
+        result = self.run_release('install')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--ignore-scripts', self.read_state()['npm_install_args'])
+        self.assertTrue(self.read_state()['job'])
+        self.assertTrue(self.read_state()['mapping'])
+        self.assertTrue((self.root/'desktop.plist').exists())
+        release = self.root/'releases'/self.sha
+        self.assertEqual(release.stat().st_mode & 0o222, 0)
+        self.assertEqual((release/'app/package.json').stat().st_mode & 0o222, 0)
+        result = self.run_release('rollback')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.read_state()['job'])
+        self.assertFalse(self.read_state()['mapping'])
+        self.assertFalse((self.root/'desktop.plist').exists())
+        self.assertFalse((self.root/'.desktop-release-state.json').exists())
+        self.assertFalse((self.root/'releases').exists())
+    def test_collision_stops_before_mutation(self):
+        (self.root/'desktop.plist').write_text('unowned')
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('requires ownership verification', result.stderr)
+        self.assertEqual((self.root/'desktop.plist').read_text(), 'unowned')
+        self.assertFalse(self.read_state()['job'])
+        self.assertFalse((self.root/'releases').exists())
+    def test_failed_publication_restores_preimage(self):
+        state = self.read_state(); state['fail_publish'] = True; self.state.write_text(json.dumps(state))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('publication failed', result.stderr)
+        self.assertTrue(self.read_state().get('publish_attempted'))
+        self.assertFalse(self.read_state()['job'])
+        self.assertFalse(self.read_state()['mapping'])
+        self.assertFalse((self.root/'desktop.plist').exists())
+        self.assertFalse((self.root/'releases').exists())
+
+    def test_upgrade_put_back_restores_previous_release(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        old_program = self.read_state()['program']
+        (self.repo/'package.json').write_text('{"version":"2"}')
+        subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'second fixture'], cwd=self.repo, check=True)
+        second = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        result = self.run_release('install', second)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.read_state()['program'], old_program)
+        result = self.run_release('rollback')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_state()['program'], old_program)
+        self.assertTrue(self.read_state()['mapping'])
+        self.assertTrue(self.read_state()['job'])
+
+    def upgrade_for_profile_check(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        (self.repo/'package.json').write_text('{"version":"profile-upgrade"}')
+        subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'profile upgrade fixture'], cwd=self.repo, check=True)
+        second = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        result = self.run_release('install', second)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_upgrade_put_back_allows_valid_profile_change(self):
+        self.upgrade_for_profile_check()
+        profile = self.root/'profile'; profile.write_text(profile.read_text().replace('module.exports = ', 'module.exports =  ', 1))
+        result = self.run_release('rollback')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_upgrade_put_back_refuses_missing_profile_without_changes(self):
+        self.upgrade_for_profile_check()
+        (self.root/'profile').unlink()
+        before = self.read_state(); plist = (self.root/'desktop.plist').read_bytes()
+        result = self.run_release('rollback')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('previous release profile invalid', result.stderr)
+        self.assertEqual(self.read_state(), before)
+        self.assertEqual((self.root/'desktop.plist').read_bytes(), plist)
+
+    def test_failed_upgrade_restores_previous_release(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        old_program = self.read_state()['program']
+        (self.repo/'package.json').write_text('{"version":"3"}')
+        subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'third fixture'], cwd=self.repo, check=True)
+        second = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        state = self.read_state(); state['fail_bootstrap'] = 1; self.state.write_text(json.dumps(state))
+        result = self.run_release('install', second)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('service activation failed', result.stderr)
+        self.assertEqual(self.read_state()['program'], old_program)
+        self.assertTrue(self.read_state()['mapping'])
+        self.assertTrue(self.read_state()['job'])
+
+    def test_failed_upgrade_build_preserves_previous_release(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        old_program = self.read_state()['program']
+        (self.repo/'package.json').write_text('{"version":"4"}')
+        subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'fourth fixture'], cwd=self.repo, check=True)
+        second = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        state = self.read_state(); state['fail_npm'] = True; self.state.write_text(json.dumps(state))
+        result = self.run_release('install', second)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.read_state().get('npm_attempted'))
+        self.assertEqual(self.read_state()['program'], old_program)
+        self.assertTrue(self.read_state()['mapping']); self.assertTrue(self.read_state()['job'])
+        self.assertFalse((self.root/'releases'/second).exists())
+
+    def test_modified_release_is_not_removed(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        release = self.root/'releases'/self.sha
+        release.chmod(0o700)
+        (release/'unfamiliar').write_text('preserve')
+        result = self.run_release('rollback')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('release tree verification failed', result.stderr)
+        self.assertEqual((release/'unfamiliar').read_text(), 'preserve')
+        self.assertTrue(self.read_state()['job'])
+        self.assertTrue(self.read_state()['mapping'])
+
+    def test_failed_build_cleans_owned_artifacts(self):
+        state = self.read_state(); state['fail_npm'] = True; self.state.write_text(json.dumps(state))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.read_state().get('npm_attempted'))
+        self.assertFalse(self.read_state()['job'])
+        self.assertFalse(self.read_state()['mapping'])
+        self.assertFalse((self.root/'releases').exists())
+        self.assertFalse((self.root/'.desktop-release-state.json').exists())
+
+    def test_other_listener_refused_before_mutation(self):
+        state = self.read_state(); state['foreign_listener'] = True; self.state.write_text(json.dumps(state))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('listener port occupied', result.stderr)
+        self.assertFalse((self.root/'releases').exists())
+        self.assertFalse(self.read_state()['job'])
+
+    def test_publication_collision_refused_before_mutation(self):
+        state = self.read_state(); state['mapping'] = True; state['target'] = 'http://127.0.0.1:8080'; self.state.write_text(json.dumps(state))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('publication port occupied', result.stderr)
+        self.assertFalse((self.root/'releases').exists())
+        self.assertTrue(self.read_state()['mapping'])
+
+    def test_bad_private_value_not_reported(self):
+        config = json.loads(self.config.read_text()); config['origin'] = 'https://[sensitive-synthetic]'; self.config.write_text(json.dumps(config))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('sensitive-synthetic', result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+
+    def test_world_writable_config_parent_rejected(self):
+        shared = self.root/'shared'; shared.mkdir(mode=0o777); shared.chmod(0o777)
+        moved = shared/'private.json'; moved.write_bytes(self.config.read_bytes()); moved.chmod(0o600); self.config = moved
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('private input unavailable', result.stderr)
+        self.assertFalse((self.root/'releases').exists())
+
+    def test_boolean_port_rejected(self):
+        config = json.loads(self.config.read_text()); config['port'] = True; self.config.write_text(json.dumps(config))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid configured port', result.stderr)
+        self.assertFalse((self.root/'releases').exists())
+
+    def test_internal_hardlinks_are_safe(self):
+        state = self.read_state(); state['internal_hardlinks'] = True; self.state.write_text(json.dumps(state))
+        result = self.run_release('install')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_release('rollback').returncode, 0)
+
+    def test_external_hardlink_rejected_before_chmod(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('release_fixture', SCRIPT)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        release = self.root/'tree'; release.mkdir(); outside = self.root/'outside'; outside.write_text('fixture'); outside.chmod(0o600)
+        os.link(outside, release/'link')
+        with self.assertRaises(module.ReleaseError): module.freeze_release(release)
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o600)
+
+    def test_broken_release_symlink_rejected(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('release_fixture', SCRIPT)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        release = self.root/'tree'; release.mkdir(); (release/'broken').symlink_to('missing')
+        with self.assertRaises((module.ReleaseError, FileNotFoundError)): module.freeze_release(release)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.environ.get('DESKTOP_REHEARSAL_REPO') and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted', 'hosted candidate rehearsal only')
+    def test_hosted_candidate_build_install_failure_and_put_back(self):
+        self.repo = pathlib.Path(os.environ['DESKTOP_REHEARSAL_REPO']).resolve()
+        self.sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        config = json.loads(self.config.read_text())
+        config['npm'] = shutil.which('npm'); config['node'] = shutil.which('node')
+        self.assertTrue(config['npm'] and config['node'])
+        self.config.write_text(json.dumps(config))
+        home = self.root/'isolated-home'; home.mkdir(mode=0o700)
+        self.env.update(HOME=str(home), TMPDIR=str(self.root))
+        state = self.read_state(); state['fail_publish'] = True; state['real_listener'] = True
+        state['real_lsof'] = shutil.which('lsof'); state['port'] = self.port
+        self.assertTrue(state['real_lsof']); self.state.write_text(json.dumps(state))
+        failure = self.run_release('install')
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn('publication failed', failure.stderr)
+        self.assertTrue(self.read_state().get('publish_attempted'))
+        self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
+        self.assertFalse((self.root/'desktop.plist').exists()); self.assertFalse((self.root/'releases').exists())
+        state = self.read_state(); state['fail_publish'] = False; self.state.write_text(json.dumps(state))
+        result = self.run_release('install')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        release = self.root/'releases'/self.sha
+        self.assertTrue((release/'asset-manifest.json').is_file())
+        self.assertEqual(release.stat().st_mode & 0o222, 0)
+        with socket.create_connection(('127.0.0.1', self.port), timeout=2): pass
+        self.assertEqual(self.run_release('rollback').returncode, 0)
+        with socket.socket() as probe:
+            self.assertNotEqual(probe.connect_ex(('127.0.0.1', self.port)), 0)
+        self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
+        self.assertFalse((self.root/'desktop.plist').exists()); self.assertFalse((self.root/'releases').exists())
+
+    def test_release_path_inside_shared_data_root_is_refused(self):
+        config = json.loads(self.config.read_text()); config['release_root'] = str(self.catalog/'unwanted'); self.config.write_text(json.dumps(config))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('deployment overlaps a data root', result.stderr)
+        self.assertFalse((self.catalog/'unwanted').exists())
+        self.assertFalse(self.read_state()['job'])
+
+    def test_public_profile_or_credential_is_refused(self):
+        for name in ('profile', 'credential'):
+            target = self.root/name; target.chmod(0o644)
+            result = self.run_release('install')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('private input unavailable', result.stderr)
+            self.assertFalse((self.root/'releases').exists())
+            target.chmod(0o600)
+
+    def test_new_publication_collision_during_build_is_preserved(self):
+        state = self.read_state(); state['inject_mapping'] = True; self.state.write_text(json.dumps(state))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.read_state()['job'])
+        self.assertTrue(self.read_state()['mapping'])
+        self.assertEqual(self.read_state()['target'], 'http://127.0.0.1:8080')
+
+    def test_unowned_listener_blocks_rollback_before_changes(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        state = self.read_state(); state['foreign_listener'] = True; self.state.write_text(json.dumps(state))
+        result = self.run_release('rollback')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.read_state()['job'])
+        self.assertTrue(self.read_state()['mapping'])
+        self.assertTrue((self.root/'desktop.plist').exists())
+
+    def test_concurrent_release_is_refused_without_changes(self):
+        state = self.read_state(); state['hold_npm'] = True; self.state.write_text(json.dumps(state))
+        first = subprocess.Popen([sys.executable, str(SCRIPT), 'install', str(self.config), str(self.repo), self.sha], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not self.read_state().get('npm_started') and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(self.read_state().get('npm_started'))
+            second = self.run_release('install')
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn('release operation already running', second.stderr)
+            original = self.config; alias = self.root/'alternate.json'
+            alias.write_bytes(original.read_bytes()); alias.chmod(0o600); self.config = alias
+            try:
+                other = self.run_release('install')
+                self.assertNotEqual(other.returncode, 0)
+                self.assertIn('release operation already running', other.stderr)
+            finally:
+                self.config = original
+            out, err = first.communicate(timeout=20)
+            self.assertEqual(first.returncode, 0, err)
+            self.assertEqual(self.run_release('rollback').returncode, 0)
+        finally:
+            if first.poll() is None: first.kill()
+            first.communicate()
+
+    def test_bridge_profile_must_reference_configured_credential(self):
+        target = self.root/'profile'; source = target.read_text(); profile = json.loads(source[len('module.exports = '):-2])
+        profile['chatStream']['tokenPath'] = str(self.root/'different-credential')
+        target.write_text('module.exports = '+json.dumps(profile)+';\n')
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('profile credential mismatch', result.stderr)
+        self.assertFalse((self.root/'releases').exists())
+        self.assertFalse(self.read_state()['job'])
+
+    def test_profile_change_during_build_stops_before_activation(self):
+        state = self.read_state(); state['mutate_profile'] = True; state['profile_target'] = str(self.root/'profile'); self.state.write_text(json.dumps(state))
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('private profile changed during build', result.stderr)
+        self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
+        self.assertFalse((self.root/'releases').exists())
+
+    def test_first_release_put_back_works_if_profile_and_credential_disappear(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        (self.root/'profile').unlink(); (self.root/'credential').unlink()
+        result = self.run_release('rollback')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
+        self.assertFalse((self.root/'desktop.plist').exists()); self.assertFalse((self.root/'releases').exists())
+
+    def test_profile_credential_symlink_is_refused_before_activation(self):
+        link = self.root/'credential-link'; link.symlink_to(self.root/'credential')
+        target = self.root/'profile'; source = target.read_text(); profile = json.loads(source[len('module.exports = '):-2])
+        profile['chatStream']['tokenPath'] = str(link)
+        target.write_text('module.exports = '+json.dumps(profile)+';\n')
+        result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('private input unavailable', result.stderr)
+        self.assertFalse((self.root/'releases').exists())
+        self.assertFalse(self.read_state()['job'])
+
+    def test_listener_collision_stops_before_mutation(self):
+        with socket.socket() as blocker:
+            blocker.bind(('127.0.0.1', self.port))
+            result = self.run_release('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('release operation failed', result.stderr)
+        self.assertFalse(self.read_state()['job'])
+        self.assertFalse((self.root/'releases').exists())
+
+if __name__ == '__main__': unittest.main()

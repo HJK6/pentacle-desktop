@@ -1,0 +1,6 @@
+{
+  "fixtures": {
+    "test/web_auth_tailscale.test.js": "The sole shared-space match is the published RFC 6598 prefix constant used for computed boundary tests."
+  },
+  "version": 1
+}
