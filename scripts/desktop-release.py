@@ -165,7 +165,12 @@ def journal(step, exit_status, stderr='', **fields):
     if _rollback_journal_fd is None:
         raise ReleaseError('rollback journal unavailable')
     row = {'step': step, 'exit_status': exit_status, 'stderr': stderr, **fields}
-    os.write(_rollback_journal_fd, (json.dumps(row, sort_keys=True) + '\n').encode())
+    data = memoryview((json.dumps(row, sort_keys=True) + '\n').encode())
+    while data:
+        written = os.write(_rollback_journal_fd, data)
+        if written <= 0:
+            raise ReleaseError('rollback journal unavailable')
+        data = data[written:]
     os.fsync(_rollback_journal_fd)
 
 def rollback_step(name, function):
@@ -177,12 +182,23 @@ def rollback_step(name, function):
         return result
     except Exception as error:
         journal(name, 1, str(error))
-        raise ReleaseError(name + ' failed') from None
+        detail = ': ' + str(error) if isinstance(error, ReleaseError) else ''
+        raise ReleaseError(name + ' failed' + detail) from None
     finally:
         _rollback_step_name = previous
 
 def run_capture(argv, **kwargs):
-    result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, **kwargs)
+    try:
+        result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        if _rollback_step_name is not None:
+            stderr = error.stderr or b''
+            journal(_rollback_step_name, 124, stderr.decode(errors='replace') if isinstance(stderr, bytes) else str(stderr))
+        raise
+    except OSError as error:
+        if _rollback_step_name is not None:
+            journal(_rollback_step_name, 1, str(error))
+        raise
     if _rollback_step_name is not None:
         journal(_rollback_step_name, result.returncode, result.stderr.decode(errors='replace'))
     return result
@@ -469,7 +485,8 @@ def rollback_first(config_path, config):
     import shutil
     open_rollback_journal(config_path)
     state_file = state_path(config_path)
-    state = read_state(state_file)
+    state = rollback_step('state', lambda: read_state(state_file))
+    journal('transaction', 0, state_sha256=__import__('hashlib').sha256(state_file.read_bytes()).hexdigest(), release_sha=state.get('sha'))
     plist, root = Path(config['plist']), Path(config['release_root'])
     def ownership():
         if state.get('config_sha256') != config_fingerprint(config):
@@ -773,16 +790,18 @@ def continuity_after_cleanup(config_path, config, release_sha):
     receipt = Path(config_path).parent / 'before-receipt.json'
     checker = checkout / 'scripts' / 'desktop-probe.cjs'
     try:
-        if checkout.is_relative_to(root) or checker.resolve().is_relative_to(root) or not checker.is_file():
+        if (checkout.is_relative_to(root) or checker.is_symlink() or not checker.is_file() or
+                not checker.resolve().is_relative_to(checkout) or not re.fullmatch(r'[0-9a-f]{40}', release_sha or '')):
             return 'continuity_unproven'
         read_private_input(config['profile'], content=True)
         read_private_input(receipt, content=True)
         top = run_capture(['git', '-C', str(checkout), 'rev-parse', '--show-toplevel'])
         clean = run_capture(['git', '-C', str(checkout), 'status', '--porcelain', '--untracked-files=normal'])
+        tracked = run_capture(['git', '-C', str(checkout), 'ls-files', '--error-unmatch', 'scripts/desktop-probe.cjs'])
         head_tree = run_capture(['git', '-C', str(checkout), 'rev-parse', 'HEAD^{tree}'])
         release_tree = run_capture(['git', '-C', str(checkout), 'rev-parse', release_sha + '^{tree}'])
         if (top.returncode or Path(top.stdout.decode().strip()).resolve() != checkout or clean.returncode or clean.stdout.strip() or
-                head_tree.returncode or release_tree.returncode or head_tree.stdout.strip() != release_tree.stdout.strip()):
+                tracked.returncode or head_tree.returncode or release_tree.returncode or head_tree.stdout.strip() != release_tree.stdout.strip()):
             return 'continuity_unproven'
         result = run_capture([config['node'], str(checker), 'continuity', str(config_path), str(receipt)])
         try:
@@ -802,7 +821,10 @@ if __name__ == '__main__':
     try:
         if len(sys.argv) < 3 or sys.argv[1] not in ('install', 'rollback'):
             raise ReleaseError('invalid invocation')
-        lock_fd = acquire_config_lock(sys.argv[2])
+        try:
+            lock_fd = acquire_config_lock(sys.argv[2])
+        except ReleaseError as error:
+            raise ReleaseError('config_lock failed: ' + str(error)) from None
         if sys.argv[1] == 'rollback':
             open_rollback_journal(sys.argv[2])
             config, expected_profile = rollback_step('config', lambda: load_config(sys.argv[2], for_rollback=True))

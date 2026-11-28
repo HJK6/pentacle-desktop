@@ -566,7 +566,7 @@ p.write_text(json.dumps(s))
             return original(path,*args,**kwargs)
         patcher=mock.patch.object(pathlib.Path, 'unlink', unlink) if operation == 'plist' else mock.patch.object(shutil, 'rmtree', side_effect=PermissionError('fixture release removal failed'))
         try:
-            with patcher:
+            with mock.patch.dict(os.environ, self.env), patcher:
                 with self.assertRaisesRegex(module.ReleaseError, step): module.rollback_first(str(self.config), config)
         finally:
             if getattr(module, '_rollback_journal_fd', None) is not None: os.close(module._rollback_journal_fd); module._rollback_journal_fd=None

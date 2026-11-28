@@ -14,3 +14,7 @@ The private deployment config must remain unchanged until put-back; ownership ve
 The service serves the new web at `/next/` and redirects `/` there. Its copied shell bridge and host use the configured desktop origin; the existing web host retains its own origin and legacy routes until retirement.
 
 Builds install locked dependencies without lifecycle scripts, then rebuild the locked native terminal dependency before the web build.
+
+Rollback records each ownership, mutation and verification step in a private transaction journal, including command exit status and stderr. The journal and the private before receipt remain outside the release tree. Use the reviewed, clean caller checkout as the working directory, even if invoking the rollback script from an installed release; the continuity checker is loaded only from that caller checkout after cleanup.
+
+A first-release rollback verifies that its job, listener, publication, plist and release root are absent. Upgrade rollback verifies the owned previous release and publication. The final result is `pass` only when the applicable desktop readback and the existing web/daemon continuity check against the private before receipt both pass. `fail` identifies the unsuccessful step. `continuity_unproven` has a distinct nonzero exit when cleanup completed but the private profile, receipt or trusted caller checker is unavailable. Missing profile never prevents first-release cleanup. A service-removal status of 113 is accepted only after a separate absent-service readback.
