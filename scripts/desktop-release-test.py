@@ -661,6 +661,52 @@ with mock.patch.object(pathlib.Path,'unlink',unlink): runpy.run_path(script,run_
         rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
         self.assertTrue(any(row.get('step')=='profile_recheck' and row.get('exit_status') != 0 for row in rows))
 
+    def prepare_real_continuity_checker(self):
+        node=shutil.which('node'); self.assertTrue(node)
+        checker=pathlib.Path(__file__).with_name('desktop-probe.cjs').resolve()
+        destination=self.repo/'scripts/desktop-probe.cjs'; shutil.copyfile(checker,destination)
+        subprocess.run(['git','add','scripts/desktop-probe.cjs'],cwd=self.repo,check=True)
+        subprocess.run(['git','commit','-qm','real checker fixture'],cwd=self.repo,check=True)
+        self.sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=self.repo,text=True).strip()
+        config=json.loads(self.config.read_text());config['node']=node;self.config.write_text(json.dumps(config))
+        preload=self.root/'controlled-observations.cjs'
+        preload.write_text(r"""
+const {EventEmitter}=require('node:events');
+const child=require('node:child_process'); const original=child.execFileSync;
+child.execFileSync=(program,args,options)=>{
+ if(program==='ps') return '123 node /example/release/server --profile demo\\n'+(process.env.CONTROL_MISSING_DAEMON?'':'456 python /example/services/chat-stream-v2/main.py --db fixture\\n');
+ if(args.includes('-F')) return args.includes('123')?'p123\\nn127.0.0.1:34567\\n':'p456\\nn127.0.0.1:23456\\n';
+ if(args[0]==='serve' && args[1]==='status') return JSON.stringify({TCP:{443:{HTTPS:true}},Web:{'example.com:443':{Handlers:{'/':{Proxy:'http://127.0.0.1:34567'}}}}});
+ return original(program,args,options);
+};
+const https=require('node:https');
+https.get=(target,options,callback)=>{const req=new EventEmitter();req.destroy=()=>{};process.nextTick(()=>{const res=new EventEmitter();res.statusCode=200;callback(res);process.nextTick(()=>{res.emit('data',Buffer.from(JSON.stringify({ok:true,release_sha:'a'.repeat(40),build_id:'b'.repeat(16),min_protocol_version:2,max_protocol_version:2})));res.emit('end');});});return req;};
+const Module=require('node:module');const load=Module._load;
+class Socket extends EventEmitter {static OPEN=1;constructor(){super();this.readyState=1;process.nextTick(()=>this.emit('open'));}send(){process.nextTick(()=>this.emit('message',Buffer.from(JSON.stringify({id:1,ok:true,result:{connected:true,runtime_sha:'c'.repeat(40)}}))));}close(){}terminate(){}}
+Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socket};return load.call(this,name,parent,isMain);};
+""")
+        self.env['NODE_OPTIONS']='--require='+str(preload)
+        expression="const p=require(process.argv[1]);p.captureCurrent(p.createIO(JSON.parse(require('fs').readFileSync(process.argv[2]))),'ws://127.0.0.1:23456').then(x=>console.log(JSON.stringify({ok:true,...x}))).catch(()=>process.exit(1))"
+        baseline=subprocess.run([node,'-e',expression,str(destination),str(self.config)],env=self.env,cwd=self.repo,capture_output=True,text=True)
+        self.assertEqual(baseline.returncode,0,baseline.stderr)
+        receipt=self.root/'before-receipt.json';receipt.write_text(baseline.stdout);receipt.chmod(0o600)
+
+    def test_release_started_real_checker_uses_controlled_observations(self):
+        self.prepare_real_continuity_checker();self.assertEqual(self.run_release('install').returncode,0)
+        released=self.root/'releases'/self.sha/'app/scripts/desktop-release.py'
+        result=subprocess.run([sys.executable,str(released),'rollback',str(self.config)],env=self.env,cwd=self.repo,capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr);self.assertIn('rollback pass',result.stdout)
+        self.assertFalse((self.root/'releases').exists())
+
+    def test_observed_missing_daemon_fails_after_owned_cleanup(self):
+        self.prepare_real_continuity_checker();self.assertEqual(self.run_release('install').returncode,0)
+        env=dict(self.env,CONTROL_MISSING_DAEMON='1')
+        result=subprocess.run([sys.executable,str(SCRIPT),'rollback',str(self.config)],env=env,cwd=self.repo,capture_output=True,text=True)
+        self.assertEqual(result.returncode,1,result.stderr);self.assertIn('continuity',result.stderr)
+        self.assertFalse((self.root/'desktop.plist').exists());self.assertFalse((self.root/'releases').exists())
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step')=='continuity' and row.get('verdict')=='fail' for row in rows))
+
     def test_profile_credential_symlink_is_refused_before_activation(self):
         link = self.root/'credential-link'; link.symlink_to(self.root/'credential')
         target = self.root/'profile'; source = target.read_text(); profile = json.loads(source[len('module.exports = '):-2])
