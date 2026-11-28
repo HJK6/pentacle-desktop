@@ -159,7 +159,13 @@ p.write_text(json.dumps(s))
         args = [sys.executable, str(SCRIPT), operation, str(self.config)]
         if operation == 'install': args += [str(self.repo), sha or self.sha]
         return subprocess.run(args, env=self.env, capture_output=True, text=True)
-    def read_state(self): return json.loads(self.state.read_text())
+    def read_state(self):
+        # A stand-in may be replacing its JSON while the concurrency test polls.
+        for attempt in range(50):
+            try: return json.loads(self.state.read_text())
+            except json.JSONDecodeError:
+                if attempt == 49: raise
+                time.sleep(0.01)
     def test_standins_model_foreign_service_mutations(self):
         subprocess.run([str(self.bin/'launchctl'), 'bootout', 'gui/1/foreign.example'], env=self.env, check=True)
         subprocess.run([str(self.bin/'tailscale'), 'serve', '--https=23456', 'off'], env=self.env, check=True)
