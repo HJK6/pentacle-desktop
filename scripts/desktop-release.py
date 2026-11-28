@@ -785,11 +785,11 @@ def rollback_upgrade(config_path, config):
     rollback_step('state_restore', lambda: save_state(state_file, old))
 
 def continuity_after_cleanup(config_path, config, release_sha):
-    checkout = Path.cwd().resolve()
-    root = Path(config['release_root']).resolve()
-    receipt = Path(config_path).parent / 'before-receipt.json'
-    checker = checkout / 'scripts' / 'desktop-probe.cjs'
     try:
+        checkout = Path.cwd().resolve()
+        root = Path(config['release_root']).resolve()
+        receipt = Path(config_path).parent / 'before-receipt.json'
+        checker = checkout / 'scripts' / 'desktop-probe.cjs'
         if (checkout.is_relative_to(root) or checker.is_symlink() or not checker.is_file() or
                 not checker.resolve().is_relative_to(checkout) or not re.fullmatch(r'[0-9a-f]{40}', release_sha or '')):
             return 'continuity_unproven'
