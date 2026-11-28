@@ -436,7 +436,22 @@ test('continuity readback compares both existing service identities to the priva
     assert.deepEqual(await runProbe(['continuity', configPath, beforePath], io), { ok: true, verdicts: { continuity: true } });
     const changed = { ...io, snapshot: async () => ({ connected: true, runtime_sha: 'd'.repeat(40) }) };
     assert.deepEqual(await runProbe(['continuity', configPath, beforePath], changed), { ok: false, verdicts: { continuity: false } });
+    const missingDaemon = { ...io, processes: () => '123 node /example/release/server --profile demo\n' };
+    assert.deepEqual(await runProbe(['continuity', configPath, beforePath], missingDaemon), { ok: false, verdicts: { continuity: false } });
     fs.unlinkSync(profilePath);
     await assert.rejects(() => runProbe(['continuity', configPath, beforePath], io));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('continuity command preserves nested stderr for the private transaction journal', () => {
+  const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const { createIO } = require('./desktop-probe.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-stderr-')), oldPath = process.env.PATH;
+  try {
+    const command = path.join(root, 'ps');
+    fs.writeFileSync(command, '#!/bin/sh\necho fixture-nested-stderr >&2\nexit 71\n', { mode: 0o700 });
+    process.env.PATH = root;
+    assert.throws(() => createIO({}).processes(), error => String(error.stderr || '').includes('fixture-nested-stderr'));
+  } finally { process.env.PATH = oldPath; fs.rmSync(root, { recursive: true, force: true }); }
 });
