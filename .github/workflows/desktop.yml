@@ -92,6 +92,21 @@ jobs:
           ref: ${{ steps.pin.outputs.commit }}
           path: daemon
           persist-credentials: false
+      - name: Apply valid incompatible daemon range
+        working-directory: daemon
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          file = Path('services/chat-stream-v2/daemon_identity.json')
+          identity = json.loads(file.read_text())
+          assert identity['protocol_version'] == 2
+          assert identity['min_protocol_version'] == 2
+          assert identity['max_protocol_version'] == 2
+          identity.update(protocol_version=3, min_protocol_version=3, max_protocol_version=3)
+          file.write_text(json.dumps(identity, indent=2) + '\n')
+          print('RED patch applied: protocol 3, range 3-3')
+          PY
       - name: Install fixture dependencies
         run: |
           sudo apt-get update
