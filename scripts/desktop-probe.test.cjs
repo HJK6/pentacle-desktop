@@ -318,7 +318,10 @@ test('post readback checks every surface without exposing paths or data', async 
     const entry = '<head><!--PENTACLE_CONFIG--></head>', publicConfig = expectedPublicConfig({config: profile, warnings: []}, {build_id: 'b'.repeat(16)}, require('node:os').hostname(), process.platform);
     const served = entry.replace('<!--PENTACLE_CONFIG-->', `<script>window.__PENTACLE_CONFIG__=${JSON.stringify(publicConfig)};</script>`);
     fs.writeFileSync(path.join(app, 'renderer/dist/web/next/index.html'), entry);
-    fs.writeFileSync(path.join(release, 'asset-manifest.json'), JSON.stringify({ 'next/index.html': digest(entry) }));
+    const designEmbed = '<main>design fixture</main>', forgeEmbed = '<main>forge fixture</main>';
+    fs.writeFileSync(path.join(release, 'asset-manifest.json'), JSON.stringify({
+      'next/index.html': digest(entry), 'next/design-embed.html': digest(designEmbed), 'next/forge-embed.html': digest(forgeEmbed),
+    }));
     fs.writeFileSync(config.plist, 'owned plist', { mode: 0o600 });
     const state = { phase: 'active', sha, config_sha256: configFingerprint(config), root_inode: String(fs.statSync(config.release_root, { bigint: true }).ino),
       release_inode: String(fs.statSync(release, { bigint: true }).ino), release_digest: 'b'.repeat(64), plist_sha256: digest('owned plist'), profile_sha256: digest(fs.readFileSync(profilePath)) };
@@ -332,8 +335,10 @@ test('post readback checks every surface without exposing paths or data', async 
     const io = { processes: () => rows, listeners: pid => pid === '123' ? 'p123\nn127.0.0.1:34567\n' : 'p456\nn127.0.0.1:23456\n',
       publications: () => status, health: async () => health, snapshot: async (_, wrong) => wrong ? true : { connected: true, runtime_sha: runtime, sessions: [] },
       job: () => job, targetListeners: () => ['789'], treeDigest: () => 'b'.repeat(64), unauthorized: async () => true, localConfig: () => ({config: profile, warnings: []}),
-      get: async (_, route) => ({ status: 200, body: Buffer.from(route === '/api/config' ? JSON.stringify(publicConfig) :
-        route === '/next/' ? served : route === '/api/designs' ? JSON.stringify({ projects: [{ id: 'fixture' }] }) : 'sample') }) };
+      get: async (_, route) => ({ status: ['/next/design-embed.html', '/next/forge-embed.html'].includes(route) ? 404 : 200,
+        body: Buffer.from(route === '/api/config' ? JSON.stringify(publicConfig) : route === '/next/' ? served :
+          route === '/next/embed/design' ? designEmbed : route === '/next/embed/forge' ? forgeEmbed :
+          route === '/api/designs' ? JSON.stringify({ projects: [{ id: 'fixture' }] }) : 'sample') }) };
     const baseline = { ok: true, ...(await captureCurrent(io, profile.chatStream.url)), design_sha256: digest(JSON.stringify({ projects: [{ id: 'fixture' }] })), config_fingerprint: configFingerprint(config), desktop_preimage: digest(JSON.stringify([configFingerprint(config), 'absent'])) };
     const baselinePath = path.join(root, 'baseline.json'); fs.writeFileSync(baselinePath, JSON.stringify(baseline), { mode: 0o600 });
     const invalidBaseline = { ...baseline }; delete invalidBaseline.ok; fs.writeFileSync(baselinePath, JSON.stringify(invalidBaseline));
@@ -344,7 +349,7 @@ test('post readback checks every surface without exposing paths or data', async 
     await assert.rejects(() => runProbe(['after', configPath, baselinePath, sha], io), error => error.verdict === 'baseline');
     fs.writeFileSync(baselinePath, JSON.stringify(baseline));
     const result = await runProbe(['after', configPath, baselinePath, sha], io);
-    assert.equal(result.ok, true); assert.equal(JSON.stringify(result).includes(root), false); assert.equal(JSON.stringify(result).includes('example'), false);
+    assert.equal(result.ok, true, 'asset probe must use the intended embed routes'); assert.equal(JSON.stringify(result).includes(root), false); assert.equal(JSON.stringify(result).includes('example'), false);
     fs.writeFileSync(baselinePath, JSON.stringify({ ...baseline, design_sha256: 'f'.repeat(64) }));
     const wrongDesign = await runProbe(['after', configPath, baselinePath, sha], io);
     assert.equal(wrongDesign.ok, false); assert.equal(wrongDesign.verdicts.privateData, false);
