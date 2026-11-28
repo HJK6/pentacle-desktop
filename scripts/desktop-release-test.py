@@ -561,7 +561,7 @@ p.write_text(json.dumps(s))
             with patcher:
                 with self.assertRaisesRegex(module.ReleaseError, step): module.rollback_first(str(self.config), config)
         finally:
-            if module._rollback_journal_fd is not None: os.close(module._rollback_journal_fd); module._rollback_journal_fd=None
+            if getattr(module, '_rollback_journal_fd', None) is not None: os.close(module._rollback_journal_fd); module._rollback_journal_fd=None
         rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
         self.assertTrue(any(row.get('step') == step and row.get('exit_status') == 1 and 'fixture' in row.get('stderr','') for row in rows))
 
