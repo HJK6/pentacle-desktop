@@ -664,92 +664,108 @@ def install_upgrade(config_path, config, repo, sha, expected_profile):
         raise
 
 def rollback_upgrade(config_path, config):
-    open_rollback_journal(config_path)
-    return rollback_step('upgrade_cleanup', lambda: _rollback_upgrade(config_path, config))
-
-def _rollback_upgrade(config_path, config):
     import base64
     import hashlib
     import shutil
+    open_rollback_journal(config_path)
     state_file = state_path(config_path)
-    state = read_state(state_file)
+    state = rollback_step('state', lambda: read_state(state_file))
     old = state['previous']
     root, plist = Path(config['release_root']), Path(config['plist'])
-    if (state.get('config_sha256') != config_fingerprint(config) or root.is_symlink()
-            or not root.is_dir() or str(root.stat().st_ino) != state.get('root_inode') or plist.is_symlink()):
-        raise ReleaseError('release ownership verification failed')
-    old_bytes = base64.b64decode(state['previous_plist'], validate=True)
-    if hashlib.sha256(old_bytes).hexdigest() != old.get('plist_sha256'):
-        raise ReleaseError('preimage verification failed')
-    release_dir = root/state['sha']
-    if release_dir.is_symlink() or (release_dir.exists() and
-            (not release_dir.is_dir() or str(release_dir.stat().st_ino) != state.get('release_inode'))):
-        raise ReleaseError('release ownership verification failed')
-    old_release = root/old['sha']
-    if (old_release.is_symlink() or not old_release.is_dir()
-            or str(old_release.stat().st_ino) != old.get('release_inode')
-            or release_digest(old_release) != old.get('release_digest')):
-        raise ReleaseError('preimage release verification failed')
-    try:
-        validated_profile = profile_fingerprint(config)
-        validation = run_capture([config['node'], str(old_release/'app/server/index.js'), '--validate-desktop-config'],
-            env={'PATH': os.environ.get('PATH', ''), 'PENTACLE_DESKTOP_CONFIG': str(Path(config_path).resolve())}, timeout=30)
-        if validation.returncode or profile_fingerprint(config) != validated_profile:
-            raise ReleaseError('previous release profile invalid')
-    except (ReleaseError, OSError, subprocess.TimeoutExpired):
-        raise ReleaseError('previous release profile invalid') from None
-    if release_dir.exists():
-        if state.get('release_digest') is None and state.get('phase') != 'upgrade_build':
+    release_dir, old_release = root/state['sha'], root/old['sha']
+    def ownership():
+        if (state.get('config_sha256') != config_fingerprint(config) or root.is_symlink() or
+                not root.is_dir() or str(root.stat().st_ino) != state.get('root_inode') or plist.is_symlink()):
+            raise ReleaseError('release ownership verification failed')
+        old_bytes = base64.b64decode(state['previous_plist'], validate=True)
+        if hashlib.sha256(old_bytes).hexdigest() != old.get('plist_sha256'):
+            raise ReleaseError('preimage verification failed')
+        if release_dir.is_symlink() or (release_dir.exists() and
+                (not release_dir.is_dir() or str(release_dir.stat().st_ino) != state.get('release_inode'))):
+            raise ReleaseError('release ownership verification failed')
+        if (old_release.is_symlink() or not old_release.is_dir() or str(old_release.stat().st_ino) != old.get('release_inode') or
+                release_digest(old_release) != old.get('release_digest')):
+            raise ReleaseError('preimage release verification failed')
+        if release_dir.exists() and ((state.get('release_digest') is None and state.get('phase') != 'upgrade_build') or
+                (state.get('release_digest') is not None and release_digest(release_dir) != state['release_digest'])):
             raise ReleaseError('release tree verification failed')
-        if state.get('release_digest') is not None and release_digest(release_dir) != state['release_digest']:
-            raise ReleaseError('release tree verification failed')
-    current_bytes = plist.read_bytes() if plist.exists() else None
-    digest = hashlib.sha256(current_bytes).hexdigest() if current_bytes is not None else None
-    if digest not in (old.get('plist_sha256'), state.get('plist_sha256')):
-        raise ReleaseError('service ownership verification failed')
-    publication = publication_state(config)
-    if not owned_mapping(config, publication):
-        raise ReleaseError('publication preimage missing')
-    snapshot = {'TCP': publication['TCP'][str(config['https_port'])],
-                'Web': {key: value for key, value in publication['Web'].items()
-                        if key.endswith(':' + str(config['https_port']))}}
-    if snapshot != state.get('publication_preimage'):
-        raise ReleaseError('publication preimage changed')
-    job = run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"])
+        current_bytes = plist.read_bytes() if plist.exists() else None
+        digest = hashlib.sha256(current_bytes).hexdigest() if current_bytes is not None else None
+        if digest not in (old.get('plist_sha256'), state.get('plist_sha256')):
+            raise ReleaseError('service ownership verification failed')
+        return old_bytes, digest
+    old_bytes, plist_digest = rollback_step('ownership', ownership)
+    def validate_profile():
+        try:
+            fingerprint = profile_fingerprint(config)
+            result = run_capture([config['node'], str(old_release/'app/server/index.js'), '--validate-desktop-config'],
+                env={'PATH': os.environ.get('PATH', ''), 'PENTACLE_DESKTOP_CONFIG': str(Path(config_path).resolve())}, timeout=30)
+            if result.returncode or profile_fingerprint(config) != fingerprint:
+                raise ReleaseError('previous release profile invalid')
+            return fingerprint
+        except (ReleaseError, OSError, subprocess.TimeoutExpired):
+            raise ReleaseError('previous release profile invalid') from None
+    validated_profile = rollback_step('profile_validation', validate_profile)
+    def publication_preimage():
+        publication = publication_state(config)
+        if not owned_mapping(config, publication):
+            raise ReleaseError('publication preimage missing')
+        snapshot = {'TCP': publication['TCP'][str(config['https_port'])],
+                    'Web': {key: value for key, value in publication['Web'].items() if key.endswith(':' + str(config['https_port']))}}
+        if snapshot != state.get('publication_preimage'):
+            raise ReleaseError('publication preimage changed')
+    rollback_step('publication_preimage', publication_preimage)
+    job = rollback_step('job_status', lambda: run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"]))
     if job.returncode == 0:
         lines = [line.strip() for line in job.stdout.decode(errors='replace').splitlines()]
-        old_program = str(root/old['sha']/'app/server/index.js')
-        new_program = str(root/state['sha']/'app/server/index.js')
+        old_program = str(old_release/'app/server/index.js')
+        new_program = str(release_dir/'app/server/index.js')
         if 'path = ' + str(plist) not in lines or sum(item in lines for item in (old_program, new_program)) != 1:
-            raise ReleaseError('service ownership verification failed')
+            rollback_step('job_ownership', lambda: (_ for _ in ()).throw(ReleaseError('service ownership verification failed')))
         active = state if new_program in lines else old
-        ensure_listener_owned(config, owned_job(config, active))
+        rollback_step('listener_ownership', lambda: ensure_listener_owned(config, owned_job(config, active)))
         if new_program in lines:
-            removal = run_capture([config['launchctl'], 'bootout', f"gui/{os.getuid()}/{config['label']}"])
-            if removal.returncode not in (0, 113):
-                raise ReleaseError('service rollback failed')
-            job = run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"])
+            def remove_job():
+                result = run_capture([config['launchctl'], 'bootout', f"gui/{os.getuid()}/{config['label']}"])
+                if result.returncode not in (0, 113):
+                    raise ReleaseError('service rollback failed')
+                if result.returncode == 113:
+                    after = run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"])
+                    if after.returncode != 113:
+                        raise ReleaseError('service still present')
+            rollback_step('job_remove', remove_job)
+            job = rollback_step('job_verify', lambda: run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"]))
             if job.returncode != 113:
-                raise ReleaseError('service rollback not verified')
-            wait_listener_absent(config)
+                rollback_step('job_verify', lambda: (_ for _ in ()).throw(ReleaseError('service rollback not verified')))
+            rollback_step('listener_verify', lambda: wait_listener_absent(config))
     if job.returncode not in (0, 113):
-        raise ReleaseError('service state unavailable')
+        rollback_step('job_status', lambda: (_ for _ in ()).throw(ReleaseError('service state unavailable')))
     if job.returncode == 113:
-        ensure_listener_owned(config, None)
+        rollback_step('listener_ownership', lambda: ensure_listener_owned(config, None))
     if profile_fingerprint(config) != validated_profile:
-        raise ReleaseError('previous release profile invalid')
-    if digest != old.get('plist_sha256'):
-        replace_plist(plist, old_bytes, state['previous_plist_mode'])
+        rollback_step('profile_validation', lambda: (_ for _ in ()).throw(ReleaseError('previous release profile invalid')))
+    if plist_digest != old.get('plist_sha256'):
+        rollback_step('plist_restore', lambda: replace_plist(plist, old_bytes, state['previous_plist_mode']))
     if job.returncode == 113:
-        if run_capture([config['launchctl'], 'bootstrap', f'gui/{os.getuid()}', str(plist)]).returncode:
-            raise ReleaseError('service rollback failed')
-    verify_running(config, old)
-    if release_dir.exists():
-        make_owned_tree_removable(release_dir)
-        shutil.rmtree(release_dir)
+        def restore_job():
+            result = run_capture([config['launchctl'], 'bootstrap', f'gui/{os.getuid()}', str(plist)])
+            if result.returncode:
+                raise ReleaseError('service rollback failed')
+        rollback_step('job_restore', restore_job)
+    rollback_step('service_verify', lambda: verify_running(config, old))
+    def remove_release():
+        if release_dir.exists():
+            make_owned_tree_removable(release_dir)
+            shutil.rmtree(release_dir)
+    rollback_step('release_remove', remove_release)
+    def verify_restoration():
+        if release_dir.exists() or not plist.exists() or hashlib.sha256(plist.read_bytes()).hexdigest() != old['plist_sha256']:
+            raise ReleaseError('upgrade restoration not verified')
+        publication_preimage()
+        verify_running(config, old)
+    rollback_step('desktop_readback', verify_restoration)
     old['profile_sha256'] = validated_profile
-    save_state(state_file, old)
-
+    rollback_step('state_restore', lambda: save_state(state_file, old))
 
 def continuity_after_cleanup(config_path, config, release_sha):
     checkout = Path.cwd().resolve()

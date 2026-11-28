@@ -417,3 +417,26 @@ test('expected public config is derived locally and strips private inputs', () =
   assert.equal(result.buildId, 'a'.repeat(16));
   assert.equal(JSON.stringify(result).includes('/private/'), false);
 });
+
+test('continuity readback compares both existing service identities to the private before receipt', async () => {
+  const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const { runProbe, captureCurrent } = require('./desktop-probe.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-continuity-'));
+  try {
+    const profilePath = path.join(root, 'profile.js'), configPath = path.join(root, 'config.json'), beforePath = path.join(root, 'before.json');
+    fs.writeFileSync(profilePath, 'module.exports = {"chatStream":{"url":"ws://127.0.0.1:23456"}};\n', { mode: 0o600 });
+    fs.writeFileSync(configPath, JSON.stringify({ identity: 'tailscale', profile: profilePath }), { mode: 0o600 });
+    const rows = '123 node /example/release/server --profile demo\n456 python /example/services/chat-stream-v2/main.py --db fixture\n';
+    const status = { TCP: { 443: { HTTPS: true } }, Web: { 'example.com:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:34567' } } } } };
+    const io = { processes: () => rows, listeners: pid => pid === '123' ? 'p123\nn127.0.0.1:34567\n' : 'p456\nn127.0.0.1:23456\n',
+      publications: () => status, health: async () => ({ ok: true, release_sha: 'a'.repeat(40), build_id: 'b'.repeat(16), min_protocol_version: 2, max_protocol_version: 2 }),
+      snapshot: async () => ({ connected: true, runtime_sha: 'c'.repeat(40) }) };
+    const before = { ok: true, ...(await captureCurrent(io, 'ws://127.0.0.1:23456')) };
+    fs.writeFileSync(beforePath, JSON.stringify(before), { mode: 0o600 });
+    assert.deepEqual(await runProbe(['continuity', configPath, beforePath], io), { ok: true, verdicts: { continuity: true } });
+    const changed = { ...io, snapshot: async () => ({ connected: true, runtime_sha: 'd'.repeat(40) }) };
+    assert.deepEqual(await runProbe(['continuity', configPath, beforePath], changed), { ok: false, verdicts: { continuity: false } });
+    fs.unlinkSync(profilePath);
+    await assert.rejects(() => runProbe(['continuity', configPath, beforePath], io));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
