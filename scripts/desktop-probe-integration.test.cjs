@@ -1,0 +1,27 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { bridgeRange } = require('./desktop-probe.cjs');
+
+test('releaseIdentity reads the real built client range and checks live host health', async t => {
+  const root = path.join(__dirname, '..');
+  const metadata = JSON.parse(fs.readFileSync(path.join(root, 'renderer/dist/web/build-commit.json')));
+  const bridge = require('../main/chat_stream_client.js');
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-probe-real-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const profile = path.join(scratch, 'profile.js');
+  fs.writeFileSync(profile, "module.exports = {appName:'ProbeFixture',dashboards:{}};\n");
+  const { main } = require('../server/index.js');
+  const host = await main(['--profile', profile, '--port', '0']);
+  t.after(() => host.close());
+  const response = await fetch(`http://127.0.0.1:${host.port}/api/health`);
+  assert.equal(response.status, 200);
+  const health = await response.json();
+  assert.equal(health.release_sha, metadata.build_commit);
+  assert.deepEqual(bridgeRange(bridge, root), { min: metadata.min_protocol_version, max: metadata.max_protocol_version }, 'releaseIdentity must read the built client range');
+  assert.equal(health.min_protocol_version, metadata.min_protocol_version);
+  assert.equal(health.max_protocol_version, metadata.max_protocol_version);
+});

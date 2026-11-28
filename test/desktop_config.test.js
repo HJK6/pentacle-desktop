@@ -23,6 +23,9 @@ test('desktop configuration refuses missing inputs before listening', () => {
       fs.writeFileSync(configPath, JSON.stringify({ ...input, ...patch }));
       assert.throws(() => validateDesktopConfig(configPath));
     }
+    const { port, ...missingPort } = input;
+    fs.writeFileSync(configPath, JSON.stringify(missingPort));
+    assert.throws(() => validateDesktopConfig(configPath));
     fs.writeFileSync(configPath, JSON.stringify(input));
     fs.unlinkSync(profile);
     assert.throws(() => validateDesktopConfig(configPath));
