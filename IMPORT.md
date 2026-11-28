@@ -1,6 +1,6 @@
 # Desktop import
 
-Source: `1947f148add589aec3ec563973adfae0958401de`, including desktop wave 1 (PR 789), lane-read fixes (PRs 756, 757, 777 and 785), and harness repair/C2 fixture isolation (PR 741, `2cf9cfe2`). The daemon pin is the independently reported serving commit `e1fe850750d62dacd25a1bb11a717b1742feff9a`; C2 is present at that pin.
+Source: `1947f148add589aec3ec563973adfae0958401de`, including desktop wave 1 (PR 789), lane-read fixes (PRs 756, 757, 777 and 785), and web-gate fixture environment scrub (PR 741, `2cf9cfe2`). The daemon pin is the independently reported serving commit `e1fe850750d62dacd25a1bb11a717b1742feff9a`; C2 daemon-side fixture isolation is absent at that pin. Desktop-gate's own isolation (isolated HOME and runtime directory, asserted at `desktop-gate.test.cjs`) covers desktop fixtures on hosted runners.
 
 ## Mapping
 
