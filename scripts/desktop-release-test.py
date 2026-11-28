@@ -21,6 +21,7 @@ name=pathlib.Path(sys.argv[0]).name; a=sys.argv[1:]
 if name == 'npm':
  p=pathlib.Path(sys.argv[0]).resolve().parent.parent/'state.json'; s=json.loads(p.read_text())
  if a and a[0] == 'ci': s['npm_install_args']=a; p.write_text(json.dumps(s))
+ if a and a[0] == 'rebuild': s['npm_rebuild_args']=a; p.write_text(json.dumps(s))
  if s.get('fail_npm'):
   s['npm_attempted']=True; p.write_text(json.dumps(s)); sys.exit(9)
  if s.get('hold_npm'):
@@ -166,6 +167,7 @@ p.write_text(json.dumps(s))
         result = self.run_release('install')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--ignore-scripts', self.read_state()['npm_install_args'])
+        self.assertEqual(self.read_state().get('npm_rebuild_args'), ['rebuild', 'node-pty'])
         self.assertTrue(self.read_state()['job'])
         self.assertTrue(self.read_state()['mapping'])
         self.assertTrue((self.root/'desktop.plist').exists())

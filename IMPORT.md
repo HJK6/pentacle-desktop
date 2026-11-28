@@ -272,3 +272,5 @@ These source tests stay in pentacle with their legacy code; none asserts routes,
 - `test/web_update_available.test.js` — legacy-only dependency: `renderer/app.js`.
 
 The next-only build test replaces assertions about the removed legacy bundle with entry-asset and metadata checks. The copied voice-integration test retains all shared host/client checks; its legacy-composer-only case stays with the source test.
+
+The identity-host test expects the authorized root redirect to the new web while retaining its identity-rejection assertions.

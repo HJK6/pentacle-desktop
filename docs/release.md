@@ -12,3 +12,5 @@ Preimages are the private transaction state, prior plist bytes and prior owned p
 The private deployment config must remain unchanged until put-back; ownership verification depends on it. For an upgrade put-back, the current profile must pass the previous release’s host validation before any change. If it is missing or invalid, the command refuses without changing the service or publication; the profile owner repairs it. First-release removal does not require the profile. This prerequisite is pending integration and rehearsal.
 
 The service serves the new web at `/next/` and redirects `/` there. Its copied shell bridge and host use the configured desktop origin; the existing web host retains its own origin and legacy routes until retirement.
+
+Builds install locked dependencies without lifecycle scripts, then rebuild the locked native terminal dependency before the web build.

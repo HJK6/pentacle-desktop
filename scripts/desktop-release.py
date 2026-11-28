@@ -350,7 +350,7 @@ def build_release(config_path, config, repo, sha, release):
         build_tmp.mkdir(mode=0o700)
         env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(build_home), 'TMPDIR': str(build_tmp),
                'GIT_CEILING_DIRECTORIES': str(release.parent.parent)}
-        for arguments in (['ci', '--ignore-scripts'], ['run', 'build:web']):
+        for arguments in (['ci', '--ignore-scripts'], ['rebuild', 'node-pty'], ['run', 'build:web']):
             subprocess.run([config['npm'], *arguments], cwd=release, env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     dist = release/'renderer/dist/web'
