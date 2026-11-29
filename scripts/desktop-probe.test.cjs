@@ -385,8 +385,8 @@ test('post readback checks every surface without exposing paths or data', async 
       ['disconnected', { connected: false, runtime_sha: 'd'.repeat(40), sessions: [] }],
       ['malformed', { connected: true, runtime_sha: 'd'.repeat(40), sessions: {} }]]) {
       const rejected = await runProbe(['after', configPath, baselinePath, sha], desktopSnapshot(value));
-      assert.equal(rejected.ok, false);
       assert.equal(rejected.verdicts.daemonIdentity, false, label + ' desktop snapshot must fail daemonIdentity');
+      assert.equal(rejected.ok, false);
     }
     const drifted = await runProbe(['after', configPath, baselinePath, sha], { ...servingIO,
       snapshot: async (_origin, wrong) => wrong ? true : { connected: true, runtime_sha: 'e'.repeat(40), sessions: [] } });

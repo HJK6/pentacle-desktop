@@ -731,8 +731,10 @@ Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socke
         if upgrade: self.upgrade_for_profile_check()
         else: self.assertEqual(self.run_release('install').returncode, 0)
         state=self.read_state(); state.update(flags); self.state.write_text(json.dumps(state))
+        # An upgrade install already stopped the previous job; count only the rollback's removals.
+        prior=len(state.get('mutations', []))
         result=self.run_release('rollback')
-        bootouts=[m for m in self.read_state().get('mutations', []) if m[:2] == ['launchctl', 'bootout']]
+        bootouts=[m for m in self.read_state().get('mutations', [])[prior:] if m[:2] == ['launchctl', 'bootout']]
         rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
         return result, bootouts, [row['exit_status'] for row in rows if row.get('step') == 'job_verify']
 
@@ -759,7 +761,7 @@ Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socke
 
     def test_rollback_job_verify_foreign_descriptor_fails_closed(self):
         result, bootouts, verify = self.rollback_with_exiting_job(exiting_prints=3, foreign_after_bootout=True)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(result.returncode, 0, 'foreign descriptor must fail job_verify')
         self.assertIn('job_verify failed: service ownership verification failed', result.stderr)
         self.assertEqual(len(bootouts), 1, 'rollback must not issue a second bootout')
         self.assertEqual(verify, [0, 1]); self.assertTrue((self.root/'.desktop-release-state.json').exists())
