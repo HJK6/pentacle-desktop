@@ -1125,7 +1125,13 @@ try {
       }
     }
     if (!replace) {
-      const merged = this._mergeStreamEvents(events);
+      // A resume page's copy of a row the tab holds is the newer one, unless a
+      // live copy reached the host during the read; an overflowed buffer may
+      // have lost that copy, so it keeps the held rows.
+      const refresh = cursor !== null && read.buffer !== null && !read.buffer.overflowed;
+      const live = new Set(refresh ? read.buffer.events.map(seqOf) : []);
+      const fresh = refresh ? events.filter((event) => !live.has(seqOf(event))) : events;
+      const merged = this._mergeStreamEvents(fresh, { refresh });
       // How far a latest-window read proves the tab's history complete. Live
       // events never do: some rows are never broadcast, or arrive out of order.
       let through = null;
@@ -1133,8 +1139,9 @@ try {
         through = Math.max(newest ?? -1, resume?.complete === true ? cursor : -1);
         if (through < 0) through = null;
       }
-      if (events.length > 0) {
-        this._forwardFrame({ type: 'stream_events', stream_id, events, ...generationField,
+      if (fresh.length > 0) {
+        this._forwardFrame({ type: 'stream_events', stream_id, events: fresh, ...generationField,
+          ...(refresh ? { refresh: true } : {}),
           ...(Number.isFinite(beforeDaemonSeq) ? { before_daemon_seq: beforeDaemonSeq } : {}),
           ...(through !== null ? { history_through_daemon_seq: through } : {}) });
       }
@@ -1195,19 +1202,22 @@ try {
     return this.sendCommand(payload, 'work_lanes.show', { rawResponse: true, timeoutMs: 120000 });
   }
 
-  _mergeStreamEvents(events) {
+  _mergeStreamEvents(events, { refresh = false } = {}) {
     if (!Array.isArray(events) || events.length === 0) return 0;
-    const seen = new Set();
-    for (const existing of this._events) {
+    const seen = new Map();
+    this._events.forEach((existing, index) => {
       const seq = existing?.daemon_seq;
-      if (Number.isFinite(seq)) seen.add(seq);
-    }
+      if (Number.isFinite(seq)) seen.set(seq, index);
+    });
     let added = 0;
     for (const event of events) {
       const seq = event?.daemon_seq;
       if (Number.isFinite(seq)) {
-        if (seen.has(seq)) continue;
-        seen.add(seq);
+        if (seen.has(seq)) {
+          if (refresh) this._events[seen.get(seq)] = event;
+          continue;
+        }
+        seen.set(seq, this._events.length);
       } else {
         // Daemon broadcasts always carry daemon_seq; absence is unexpected.
         // Insert without dedup; the _recentLimit cap still bounds the ring.

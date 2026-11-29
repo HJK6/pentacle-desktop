@@ -244,10 +244,11 @@ function heldSeqRange(state: PentacleStreamState, streamId: string): { min: numb
   return min === Infinity ? null : { min, max };
 }
 
-function dropDaemonRows(state: PentacleStreamState, streamId: string): PentacleStreamState {
+function dropDaemonRows(state: PentacleStreamState, streamId: string, only?: Set<number>): PentacleStreamState {
   const current = state.eventBucketsByStream?.[streamId]?.events
     ?? state.events.filter((event) => event.stream_id === streamId);
-  const kept = current.filter((event) => !Number.isInteger(event.daemon_seq));
+  const kept = current.filter((event) => !Number.isInteger(event.daemon_seq)
+    || (only !== undefined && !only.has(event.daemon_seq as number)));
   if (kept.length === current.length) return state;
   const versions = state.eventContentVersionByStream ?? {};
   return mutatePentacleEventBuckets({
@@ -1816,8 +1817,14 @@ export class ChatStoreController {
         const range = heldSeqRange(this.state, streamId);
         if (!range || range.min > before) return this.state;
       }
-      // A replace leaves no daemon row from before it, then adds its events.
-      let next = frame.replace === true && streamId ? dropDaemonRows(this.state, streamId) : this.state;
+      // A replace leaves no daemon row from before it, then adds its events; a
+      // resume page's copy of a held row takes that row's place.
+      let next = this.state;
+      if (streamId && frame.replace === true) next = dropDaemonRows(this.state, streamId);
+      else if (streamId && frame.refresh === true) {
+        const seqs = (frame.events as PentacleEvent[]).map(event => event.daemon_seq).filter(Number.isInteger);
+        next = dropDaemonRows(this.state, streamId, new Set(seqs as number[]));
+      }
       if (next !== this.state && (frame.events as unknown[]).length === 0) {
         this.setState(next);
         return this.state;
