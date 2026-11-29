@@ -521,6 +521,7 @@ p.write_text(json.dumps(s))
         self.assertTrue(any(row.get('step') == 'publication_remove' and row.get('exit_status') == 71 and 'fixture publication removal failed' in row.get('stderr','') for row in records))
 
     def test_rollback_113_with_absent_job_finishes_desktop_cleanup(self):
+        self.prepare_real_continuity_checker()
         self.assertEqual(self.run_release('install').returncode, 0)
         state=self.read_state(); state['bootout_113_absent']=True; self.state.write_text(json.dumps(state))
         result=self.run_release('rollback')
