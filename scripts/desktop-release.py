@@ -777,8 +777,12 @@ def rollback_upgrade(config_path, config):
         if profile_fingerprint(config) != validated_profile:
             raise ReleaseError('previous release profile invalid')
     rollback_step('profile_recheck', recheck_profile)
-    if plist_digest != old.get('plist_sha256'):
-        rollback_step('plist_restore', lambda: replace_plist(plist, old_bytes, state['previous_plist_mode']))
+    def restore_plist():
+        if plist_digest != old.get('plist_sha256'):
+            replace_plist(plist, old_bytes, state['previous_plist_mode'])
+        if plist.is_symlink() or not plist.is_file() or hashlib.sha256(plist.read_bytes()).hexdigest() != old.get('plist_sha256'):
+            raise ReleaseError('previous service plist restoration not verified')
+    rollback_step('plist_restore', restore_plist)
     if job.returncode == 113:
         def restore_job():
             result = run_capture([config['launchctl'], 'bootstrap', f'gui/{os.getuid()}', str(plist)])
