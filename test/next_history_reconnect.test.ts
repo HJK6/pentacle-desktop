@@ -335,3 +335,19 @@ test('(j) a one-row probe for unresolved sends merges, and does not spend the re
   await flush();
   assert.deepEqual(tab.seqs(w.ids[0]), seqs(242, 305));
 });
+
+test('(k) a live row above the newest held row is checked without scanning a long held history', () => {
+  const id = 'h:long-history';
+  const store = new ChatStoreController();
+  store.applyFrame({ type: 'snapshot', sessions: [session(id)], events: [] });
+  store.applyFrame({ type: 'stream_events', stream_id: id, events: range(1001, 3000, id) });
+  const scans = () => (store as any).liveGuardScans;
+  assert.equal(scans(), 0);
+  for (let seq = 3001; seq <= 3050; seq++) store.applyFrame({ type: 'chat.event', event: ev(seq, id) });
+  assert.equal(scans(), 0, 'rows above the newest held row need no scan');
+  store.applyFrame({ type: 'chat.event', event: ev(5, id) });
+  assert.equal(scans(), 1, 'a row below the newest is checked against the lowest held row');
+  const held = store.getState().events.filter(e => e.stream_id === id && Number.isInteger(e.daemon_seq)).map(e => e.daemon_seq);
+  assert.equal(held.includes(5), false, 'and one below every held row is not applied');
+  assert.equal(held.includes(3050), true);
+});
