@@ -767,6 +767,106 @@ Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socke
         self.assertEqual(len(bootouts), 1, 'rollback must not issue a second bootout')
         self.assertEqual(verify, [0, 1]); self.assertTrue((self.root/'.desktop-release-state.json').exists())
 
+    def controlled_rollback(self, scenario, upgrade=False, **flags):
+        # Runs rollback in-process on a fake monotonic clock; launchctl prints after the rollback bootout follow the scenario.
+        if upgrade: self.upgrade_for_profile_check()
+        else: self.assertEqual(self.run_release('install').returncode, 0)
+        state=self.read_state(); state.update(flags); self.state.write_text(json.dumps(state))
+        harness = r"""
+import json, runpy, subprocess, sys, time
+from unittest import mock
+script, config, scenario, log_path = sys.argv[1:]
+clock = [1024.0]; removed = [False]; log = {'timeouts': [], 'sleeps': []}
+real_run = subprocess.run
+def run(argv, *args, **kwargs):
+    timeout = kwargs.pop('timeout', None)
+    if list(argv[1:2]) != ['print'] or not removed[0]:
+        result = real_run(argv, *args, **kwargs)
+        removed[0] = removed[0] or list(argv[1:2]) == ['bootout']
+        return result
+    log['timeouts'].append(timeout)
+    if scenario == 'stall':
+        if timeout is None:
+            clock[0] += 3600; return subprocess.CompletedProcess(argv, 113, b'', b'')
+        clock[0] += timeout; raise subprocess.TimeoutExpired(argv, timeout)
+    if scenario == 'late':
+        clock[0] += 30 if timeout is None else timeout
+    elif scenario == 'sleep':
+        clock[0] += (15 if timeout is None else timeout) - 0.125; log['left'] = 0.125
+    else:
+        clock[0] += 1
+    return real_run(argv, *args, **kwargs)
+def sleep(seconds):
+    log['sleeps'].append(seconds); clock[0] += seconds
+sys.argv = [script, 'rollback', config]
+try:
+    with mock.patch.object(subprocess, 'run', run), mock.patch.object(time, 'monotonic', lambda: clock[0]), mock.patch.object(time, 'sleep', sleep):
+        runpy.run_path(script, run_name='__main__')
+finally:
+    with open(log_path, 'w') as output: json.dump(log, output)
+"""
+        log_path=self.root/'controlled-log.json'
+        prior=len(state.get('mutations', []))
+        result=subprocess.run([sys.executable, '-c', harness, str(SCRIPT), str(self.config), scenario, str(log_path)],
+                              env=self.env, cwd=self.repo, capture_output=True, text=True)
+        bootouts=[m for m in self.read_state().get('mutations', [])[prior:] if m[:2] == ['launchctl', 'bootout']]
+        return result, bootouts, json.loads(log_path.read_text())
+
+    def assert_stalled_read_fails(self, upgrade):
+        result, bootouts, log = self.controlled_rollback('stall', upgrade=upgrade, exiting_prints=3)
+        self.assertIn('job_verify failed: service status read timed out', result.stderr, 'stalled read must fail as a timed-out observation')
+        self.assertTrue(log['timeouts'] and all(t is not None and 0 < t <= 15 for t in log['timeouts']), 'each read must carry the remaining budget')
+        self.assertNotEqual(result.returncode, 0); self.assertEqual(len(bootouts), 1)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertEqual([row['exit_status'] for row in rows if row.get('step') == 'job_verify'], [124, 1])
+        self.assertTrue((self.root/'.desktop-release-state.json').exists())
+
+    def test_rollback_stalled_read_fails_at_deadline(self):
+        self.assert_stalled_read_fails(upgrade=False)
+
+    def test_upgrade_rollback_stalled_read_fails_at_deadline(self):
+        self.assert_stalled_read_fails(upgrade=True)
+
+    def test_rollback_provisional_113_confirmation_read_is_bounded(self):
+        result, bootouts, log = self.controlled_rollback('stall', bootout_113_absent=True)
+        self.assertIn('job_remove failed: service status read timed out', result.stderr, 'stalled confirmation must fail as a timed-out observation')
+        self.assertNotEqual(result.returncode, 0); self.assertEqual(log['timeouts'], [15.0])
+
+    def assert_late_113_fails(self, upgrade):
+        # The job is already gone; only the deadline separates its 113 from acceptance.
+        result, bootouts, log = self.controlled_rollback('late', upgrade=upgrade)
+        self.assertNotEqual(result.returncode, 0, 'late 113 must fail')
+        self.assertIn('job_verify failed: service rollback not verified', result.stderr)
+        self.assertEqual(len(bootouts), 1); self.assertTrue((self.root/'.desktop-release-state.json').exists())
+
+    def test_rollback_late_113_fails(self):
+        self.assert_late_113_fails(upgrade=False)
+
+    def test_upgrade_rollback_late_113_fails(self):
+        self.assert_late_113_fails(upgrade=True)
+
+    def assert_shrinking_budget(self, timeouts):
+        self.assertEqual(len(timeouts), 4); self.assertEqual(timeouts[0], 15.0)
+        self.assertTrue(all(earlier > later > 0 for earlier, later in zip(timeouts, timeouts[1:])), timeouts)
+
+    def test_rollback_in_budget_113_passes(self):
+        result, bootouts, log = self.controlled_rollback('budget', exiting_prints=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_shrinking_budget(log['timeouts'][:4]); self.assertEqual(len(bootouts), 1)
+        self.assertFalse(self.read_state()['job']); self.assertFalse((self.root/'.desktop-release-state.json').exists())
+
+    def test_upgrade_rollback_in_budget_113_passes(self):
+        result, bootouts, log = self.controlled_rollback('budget', upgrade=True, exiting_prints=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_shrinking_budget(log['timeouts'][:4]); self.assertEqual(len(bootouts), 1)
+        self.assertTrue(self.read_state()['job']); self.assertTrue(self.read_state()['mapping'])
+
+    def test_rollback_sleep_is_bounded_by_remaining_budget(self):
+        result, bootouts, log = self.controlled_rollback('sleep', exiting_prints=3)
+        self.assertTrue(log['sleeps'] and log['sleeps'][0] <= log['left'], 'sleep must be bounded by the remaining budget')
+        self.assertEqual(log['timeouts'], [15.0], 'no read may start after the budget expires')
+        self.assertNotEqual(result.returncode, 0); self.assertIn('job_verify failed: service rollback not verified', result.stderr)
+
     def assert_rollback_fault_logged(self, flag, step, status, marker):
         self.assertEqual(self.run_release('install').returncode, 0)
         state=self.read_state(); state[flag]=True; self.state.write_text(json.dumps(state))
