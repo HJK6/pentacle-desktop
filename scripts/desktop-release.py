@@ -18,6 +18,9 @@ class ReleaseError(Exception):
 class JournalError(ReleaseError):
     pass
 
+# Seconds an owned job may take to finish exiting after a permitted bootout.
+JOB_EXIT_SECONDS = 15
+
 REQUIRED = ('release_root', 'plist', 'label', 'bind', 'port', 'https_port',
             'identity', 'allowed_login', 'origin', 'profile', 'credential',
             'launchctl', 'tailscale', 'lsof', 'npm', 'node')
@@ -542,7 +545,7 @@ def rollback_first(config_path, config):
     if pid is not None:
         def remove_job():
             result = run_capture([config['launchctl'], 'bootout', f'gui/{os.getuid()}/{config["label"]}'])
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + JOB_EXIT_SECONDS
             if result.returncode not in (0, 113):
                 raise ReleaseError('service rollback failed')
             if result.returncode == 113 and print_job_within(config, deadline).returncode != 113:
@@ -709,8 +712,11 @@ def install_upgrade(config_path, config, repo, sha, expected_profile):
         verify_running(config, old)
         if run_capture([config['launchctl'], 'bootout', f"gui/{os.getuid()}/{config['label']}"]).returncode:
             raise ReleaseError('service stop failed')
-        if run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"]).returncode != 113:
-            raise ReleaseError('service stop not verified')
+        deadline = time.monotonic() + JOB_EXIT_SECONDS
+        try:
+            wait_job_absent(config, str(old_release/'app/server/index.js'), deadline)
+        except ReleaseError as error:
+            raise ReleaseError('service stop not verified: ' + str(error)) from None
         wait_listener_absent(config)
         replace_plist(plist, plist_bytes, new['previous_plist_mode'])
         if run_capture([config['launchctl'], 'bootstrap', f'gui/{os.getuid()}', str(plist)]).returncode:
@@ -786,7 +792,7 @@ def rollback_upgrade(config_path, config):
         if new_program in lines:
             def remove_job():
                 result = run_capture([config['launchctl'], 'bootout', f"gui/{os.getuid()}/{config['label']}"])
-                deadline = time.monotonic() + 15
+                deadline = time.monotonic() + JOB_EXIT_SECONDS
                 if result.returncode not in (0, 113):
                     raise ReleaseError('service rollback failed')
                 if result.returncode == 113 and print_job_within(config, deadline).returncode != 113:
