@@ -1061,7 +1061,7 @@ try {
     if (Number.isFinite(beforeDaemonSeq)) payload.before_daemon_seq = Number(beforeDaemonSeq);
     // A resume read asks only for what is newer than the newest row the tab
     // held when it lost the stream. Older pages never carry one.
-    const cursor = Number.isInteger(afterDaemonSeq) && afterDaemonSeq >= 0 && !('before_daemon_seq' in payload) && !generation
+    const cursor = Number.isInteger(afterDaemonSeq) && afterDaemonSeq >= 0 && !generation
       ? afterDaemonSeq : null;
     const expected = cursor !== null && typeof expectedSessionGeneration === 'string' && expectedSessionGeneration
       ? expectedSessionGeneration : null;

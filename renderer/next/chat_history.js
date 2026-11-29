@@ -40,7 +40,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
   }
   const cursorOptions = {
     // A stream whose rows have all left the store reads its newest window afresh.
-    cursorFor: id => (cursors[id] && heldCursors()[id] ? cursors[id] : null),
+    cursorFor: id => cursors[id] || heldCursors()[id] || null,
     onCursorSettled: id => { delete cursors[id]; },
     minHeldSeq: id => heldCursors()[id]?.minSeq,
   };
@@ -120,7 +120,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
     hasOlder: id => lazy.historyHasOlder(state, id),
     loadingOlder: id => !!state.historyPaging[id]?.loading,
     loadOlder: (id, hasNewRows, stillWanted) => lazy.requestOlderHistory(state, id, cc, logger, {
-      onChange, hasNewRows, expand: stream => store.setHistoryExpanded?.(stream),
+      onChange, hasNewRows, expand: stream => store.setHistoryExpanded?.(stream), ...cursorOptions,
       stillWanted: stream => focused.includes(stream) && (!stillWanted || stillWanted(stream)),
     }),
   };
