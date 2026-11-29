@@ -1164,7 +1164,7 @@ try {
       kept = events;
     }
     const seen = new Set();
-    const frameEvents = [...kept, ...buffered].filter((event) => {
+    const frameEvents = [...kept].filter((event) => {
       const seq = seqOf(event);
       if (!Number.isInteger(seq)) return true;
       if (seen.has(seq)) return false;
