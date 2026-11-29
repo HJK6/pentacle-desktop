@@ -351,3 +351,149 @@ test('(k) a live row above the newest held row is checked without scanning a lon
   assert.equal(held.includes(5), false, 'and one below every held row is not applied');
   assert.equal(held.includes(3050), true);
 });
+
+// The read-head record of one tab for one chat: 'none', null (held nothing
+// when its latest read went out) or the newest durable seq it held then. Each
+// step of tests (p1)-(p3) names a cell of the state table in spec § 11.
+const head = (tab: Tab, stream: string) => {
+  const heads = (tab.store as any).historyReadHeads as Map<string, number | null>;
+  return heads.has(stream) ? heads.get(stream) : 'none';
+};
+const fail = (w: ReturnType<typeof world>, request: any) => w.socket().emit('message', JSON.stringify({
+  type: 'request_stream_events.error', request_id: request.request_id, error: 'server_overloaded',
+}));
+const snapshot = (tab: Tab) => tab.frame({ type: 'snapshot', sessions: streams.map(session), events: [] });
+
+test('(l) a chat first read as empty and then filled live still replaces across a later gap', async () => {
+  const w = world();
+  const S = w.ids[0];
+  const tab = w.tab();
+  w.reply(w.last(S), []);
+  await flush();
+  for (let seq = 1; seq <= 100; seq++) w.live(ev(seq, S));
+  w.reconnect();
+  const request = w.last(S);
+  for (let seq = 301; seq <= 305; seq++) w.live(ev(seq, S));
+  w.reply(request, range(242, 305, S));
+  await flush();
+  assert.deepEqual(tab.seqs(S), seqs(242, 305));
+  void tab.history.loadOlder(S, () => true);
+  assert.equal(w.last(S).before_daemon_seq, 242);
+});
+
+test('(l2) a chat whose first read failed, then filled live, replaces after a disconnect', async () => {
+  const w = world();
+  const S = w.ids[0];
+  const tab = w.tab();
+  const first = w.last(S);
+  fail(w, first);
+  await flush();
+  for (let seq = 1; seq <= 100; seq++) w.live(ev(seq, S));
+  tab.history.setConnected(false);
+  w.reconnect();
+  for (let seq = 301; seq <= 305; seq++) w.live(ev(seq, S));
+  tab.history.setConnected(true);
+  const request = w.last(S);
+  assert.notEqual(request.request_id, first.request_id);
+  w.reply(request, range(242, 305, S));
+  await flush();
+  assert.deepEqual(tab.seqs(S), seqs(242, 305));
+});
+
+test('(p1) read-head record, null column: first read, empty reply, snapshot, live rows, probe, a later read', async () => {
+  const w = world();
+  const S = w.ids[0];
+  const tab = w.tab();
+  assert.equal(head(tab, S), null, 'none + a latest read of a chat held empty -> null');
+  w.reply(w.last(S), []);
+  await flush();
+  assert.equal(head(tab, S), null, 'null + an empty reply (no frame) -> null');
+  snapshot(tab);
+  assert.equal(head(tab, S), null, 'null + a snapshot -> null');
+  for (let seq = 11; seq <= 100; seq++) w.live(ev(seq, S));
+  assert.equal(head(tab, S), null, 'null + live rows above the ceiling -> null');
+  w.live(ev(5, S));
+  assert.equal(head(tab, S), null, 'null + a live row below the lowest held -> null');
+  assert.deepEqual(tab.seqs(S), seqs(11, 100), 'and that row is not applied');
+  void client.requestStreamEvents({ streamId: S, limit: 1 });
+  w.reply(w.last(S), [ev(100, S)]);
+  await flush();
+  assert.equal(head(tab, S), null, 'null + a probe page -> null, merged');
+  tab.history.focus([]);
+  tab.history.focus([S]);
+  assert.equal(head(tab, S), 100, 'null + a later latest read -> what the tab holds now');
+});
+
+test('(p2) read-head record, null column: .error, retry, reconnect, a second reconnect mid-read', async () => {
+  const w = world();
+  const S = w.ids[0];
+  const tab = w.tab();
+  fail(w, w.last(S));
+  await flush();
+  assert.equal(head(tab, S), null, 'null + .error -> null');
+  tab.history.retry(S);
+  assert.equal(head(tab, S), null, 'null + a retry read while holding nothing -> null');
+  fail(w, w.last(S));
+  await flush();
+  w.reconnect();
+  assert.equal(head(tab, S), null, 'null + a reconnect read while holding nothing -> null');
+  for (let seq = 301; seq <= 305; seq++) w.live(ev(seq, S));
+  w.reconnect();
+  assert.equal(head(tab, S), 305, 'null + a second reconnect mid-read -> what the tab holds now');
+  w.live(ev(306, S));
+  w.reply(w.last(S), range(243, 306, S));
+  await flush();
+  assert.equal(head(tab, S), 'none', 'value + a page that overlaps -> none, merged');
+  assert.deepEqual(tab.seqs(S), seqs(243, 306));
+});
+
+test('(p3) read-head record, none and value columns: live rows, probe, snapshot, reads, disconnects, pages', async () => {
+  const w = world(2);
+  const [S, T] = w.ids;
+  const tab = w.tab();
+  w.reply(w.last(S), range(11, 100, S));
+  await flush();
+  assert.equal(head(tab, S), 'none', 'null + a page that merges -> none');
+  for (let seq = 101; seq <= 110; seq++) w.live(ev(seq, S));
+  w.live(ev(5, S));
+  assert.equal(head(tab, S), 'none', 'none + live rows above the ceiling or below the lowest held -> none');
+  void client.requestStreamEvents({ streamId: S, limit: 1 });
+  w.reply(w.last(S), [ev(111, S)]);
+  await flush();
+  snapshot(tab);
+  assert.equal(head(tab, S), 'none', 'none + a probe page or a snapshot -> none');
+  assert.deepEqual(tab.seqs(S), seqs(11, 111));
+  tab.history.focus([]);
+  tab.history.focus([S]);
+  assert.equal(head(tab, S), 111, 'none + a latest read of a held chat -> the newest held seq');
+  w.live(ev(112, S));
+  w.live(ev(5, S));
+  void client.requestStreamEvents({ streamId: S, limit: 1 });
+  w.reply(w.last(S), [ev(113, S)]);
+  await flush();
+  snapshot(tab);
+  assert.equal(head(tab, S), 111, 'value + live rows, a probe page or a snapshot -> value');
+  tab.history.setConnected(false);
+  assert.equal(head(tab, S), 111, 'value + a disconnect -> value');
+  assert.equal(head(tab, T), 'none', 'none + a disconnect while holding nothing -> none');
+  w.reconnect();
+  tab.history.setConnected(true);
+  assert.equal(head(tab, S), 111, 'value + a reconnect read -> value');
+  assert.equal(head(tab, T), 'none', 'none + a reconnect of a chat neither held nor read -> none');
+  tab.history.setConnected(false);
+  w.reconnect();
+  tab.history.setConnected(true);
+  assert.equal(head(tab, S), 111, 'value + a second reconnect mid-read -> value');
+  w.reply(w.last(S), range(50, 113, S));
+  await flush();
+  assert.equal(head(tab, S), 'none', 'value + a page that overlaps -> none, merged');
+  assert.deepEqual(tab.seqs(S), seqs(11, 113));
+  tab.history.setConnected(false);
+  assert.equal(head(tab, S), 113, 'none + a disconnect while holding rows -> the newest held seq');
+  w.reconnect();
+  tab.history.setConnected(true);
+  w.reply(w.last(S), range(237, 300, S));
+  await flush();
+  assert.equal(head(tab, S), 'none', 'value + a page above it -> none, replaced');
+  assert.deepEqual(tab.seqs(S), seqs(237, 300));
+});
