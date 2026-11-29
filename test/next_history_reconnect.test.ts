@@ -1,0 +1,255 @@
+// After a reconnect, every tab reads each chat's newest 64 rows again. A page
+// that starts above every row the tab held replaces them instead of merging
+// above a gap, and older pages then start again from that page. The real host
+// client runs against a scripted daemon socket that, like today's daemon,
+// knows no resume cursor, and each tab is a real store with its history reads.
+
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import Module, { createRequire } from 'node:module';
+import path from 'node:path';
+import { ChatStoreController } from '../renderer/src/chat_store_controller';
+
+const nodeRequire = createRequire(path.join(process.cwd(), 'package.json'));
+
+class Socket extends EventEmitter {
+  static OPEN = 1;
+  static instances: Socket[] = [];
+  readyState = 1;
+  sent: any[] = [];
+  constructor() { super(); Socket.instances.push(this); }
+  send(raw: string) { this.sent.push(JSON.parse(raw)); }
+  terminate() { this.readyState = 3; }
+  close() { this.readyState = 3; }
+  ping() {}
+}
+
+const moduleLoad = (Module as any)._load;
+(Module as any)._load = function load(name: string, parent: unknown, isMain: boolean) {
+  return name === 'ws' ? Socket : moduleLoad.call(this, name, parent, isMain);
+};
+let client: any;
+try { client = nodeRequire('./main/chat_stream_client'); } finally { (Module as any)._load = moduleLoad; }
+const { createChatHistory } = nodeRequire('./renderer/next/chat_history');
+
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+const streams: string[] = [];
+let sink: (frame: any) => void = () => {};
+client._readToken = () => '';
+client.init({ chatStream: { url: 'fixture' } }, (frame: any) => sink(frame));
+after(() => client.destroy());
+
+const session = (id: string) => ({ stream_id: id, host: 'h', session_name: id.slice(2), provider: 'claude', session_generation: 'g1' });
+const ev = (seq: number, stream: string, text = `Reply number ${seq}`) => ({
+  stream_id: stream, daemon_seq: seq, kind: 'ASSISTANT', text, message_id: `${stream}-${seq}`,
+  timestamp: new Date(1_800_000_000_000 + seq * 1000).toISOString(),
+});
+const range = (from: number, to: number, stream: string) => Array.from({ length: to - from + 1 }, (_, i) => ev(from + i, stream));
+
+function handshake() {
+  const socket = Socket.instances.at(-1)!;
+  socket.emit('open');
+  socket.emit('message', JSON.stringify({ type: 'welcome', min_protocol_version: 2, max_protocol_version: 2 }));
+  socket.emit('message', JSON.stringify({ type: 'snapshot', sessions: streams.map(session), events: [] }));
+  return socket;
+}
+
+type Tab = ReturnType<typeof makeTab>;
+function makeTab(ids: string[]) {
+  const store = new ChatStoreController();
+  store.applyFrame({ type: 'snapshot', sessions: streams.map(session), events: [] });
+  const timers: { fn: () => void; ms: number }[] = [];
+  const history = createChatHistory({
+    cc: { requestStreamEvents: (args: any) => client.requestStreamEvents(args) },
+    store, onChange() {}, logger: { warn() {}, info() {} }, setTimer: (fn: () => void, ms: number) => timers.push({ fn, ms }),
+  });
+  return {
+    store, history, timers, ids,
+    // The order the page applies a host frame in (entry.js onChatStreamFrame).
+    frame(frame: any) {
+      store.applyFrame(frame);
+      history.frame?.(frame);
+      if (frame?.type === '__reconnect') history.reconnected();
+    },
+    seqs(stream: string) {
+      return store.getState().events.filter(e => e.stream_id === stream && Number.isInteger(e.daemon_seq))
+        .map(e => e.daemon_seq).sort((a, b) => a - b);
+    },
+    text(stream: string, seq: number) {
+      return store.getState().events.find(e => e.stream_id === stream && e.daemon_seq === seq)?.text;
+    },
+  };
+}
+
+let counter = 0;
+function world(count = 1) {
+  counter += 1;
+  const ids = Array.from({ length: count }, (_, i) => `h:t${counter}s${i}`);
+  streams.push(...ids);
+  const tabs: Tab[] = [];
+  sink = frame => { for (const tab of tabs) tab.frame(frame); };
+  // A dropped socket settles every read still in flight, as the real close does.
+  client._rejectPending('Stream disconnected');
+  client._connect();
+  let socket = handshake();
+  const api = {
+    ids,
+    tab(focus = [ids[0]]) {
+      const tab = makeTab(ids);
+      tabs.push(tab);
+      tab.history.setConnected(true);
+      tab.history.focus(focus);
+      return tab;
+    },
+    socket: () => socket,
+    // The daemon restarts: the host reconnects and every tab sees __reconnect.
+    reconnect() { client._rejectPending('Stream disconnected'); client._connect(); socket = handshake(); },
+    requests(stream: string) { return socket.sent.filter(m => m.type === 'request_stream_events' && m.stream_id === stream); },
+    last(stream: string) { return api.requests(stream).at(-1); },
+    reply(request: any, events: any[], extra: Record<string, unknown> = {}) {
+      socket.emit('message', JSON.stringify({ type: 'request_stream_events.ok', stream_id: request.stream_id, events, complete: true, request_id: request.request_id, ...extra }));
+    },
+    live(event: any) { socket.emit('message', JSON.stringify({ type: 'chat.event', event })); },
+  };
+  return api;
+}
+
+const seqs = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+// A tab that read 1-100 of its chat, so older pages are still to come below 1.
+async function loaded(w: ReturnType<typeof world>, focus?: string[]) {
+  const tab = w.tab(focus);
+  for (const stream of focus || [w.ids[0]]) w.reply(w.last(stream), range(1, 100, stream));
+  await flush();
+  return tab;
+}
+
+test('(a) a disconnect that missed more than 64 rows ends with no hole', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  const request = w.last(w.ids[0]);
+  assert.equal(request.limit, 64);
+  assert.equal(request.before_daemon_seq, undefined);
+  w.reply(request, range(237, 300, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(237, 300));
+  assert.equal(tab.history.hasOlder(w.ids[0]), true);
+});
+
+test('(a2) a page that starts right after the newest held row still replaces, since seqs are not dense', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  w.reply(w.last(w.ids[0]), range(101, 164, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(101, 164));
+});
+
+test('(b) a short disconnect merges with no duplicates and keeps older pages', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  w.reply(w.last(w.ids[0]), range(37, 100, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(1, 100), 'nothing new: the held rows stay');
+  w.reconnect();
+  w.reply(w.last(w.ids[0]), range(51, 114, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(1, 114), 'an overlapping page merges once');
+  void tab.history.loadOlder(w.ids[0], () => true);
+  assert.equal(w.last(w.ids[0]).before_daemon_seq, 1, 'older paging carries on from the held rows');
+});
+
+test('(c) scrolling back after a replace pages older history from the new floor', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  w.reply(w.last(w.ids[0]), range(237, 300, w.ids[0]));
+  await flush();
+  void tab.history.loadOlder(w.ids[0], () => true);
+  const older = w.last(w.ids[0]);
+  assert.equal(older.before_daemon_seq, 237);
+  w.reply(older, range(173, 236, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(173, 300));
+  void tab.history.loadOlder(w.ids[0], () => true);
+  assert.equal(w.last(w.ids[0]).before_daemon_seq, 173);
+});
+
+test('(d) every tab on the connection replaces, and each pages from the floor', async () => {
+  const w = world();
+  const one = await loaded(w);
+  const two = w.tab();
+  w.reply(w.last(w.ids[0]), range(1, 100, w.ids[0]));
+  await flush();
+  w.reconnect();
+  const reads = w.requests(w.ids[0]);
+  assert.equal(reads.length, 2, 'each tab reads the chat again');
+  w.reply(reads[0], range(237, 300, w.ids[0]));
+  await flush();
+  for (const tab of [one, two]) assert.deepEqual(tab.seqs(w.ids[0]), seqs(237, 300));
+  w.reply(reads[1], range(237, 300, w.ids[0]));
+  await flush();
+  for (const tab of [one, two]) assert.deepEqual(tab.seqs(w.ids[0]), seqs(237, 300), 'the second page merges');
+  void two.history.loadOlder(w.ids[0], () => true);
+  assert.equal(w.last(w.ids[0]).before_daemon_seq, 237);
+});
+
+test('(e) a live row that arrives during the read survives the replace', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  const request = w.last(w.ids[0]);
+  w.live(ev(301, w.ids[0]));
+  w.reply(request, range(237, 300, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(237, 301));
+});
+
+test('(f) a live row older than every held row is not applied', async () => {
+  const w = world();
+  const tab = w.tab();
+  w.reply(w.last(w.ids[0]), range(37, 100, w.ids[0]));
+  await flush();
+  w.live(ev(5, w.ids[0]));
+  w.live(ev(101, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(37, 101));
+});
+
+test('(g) an older page answered after a replace is not applied under the gap', async () => {
+  const w = world();
+  const one = w.tab();
+  w.reply(w.last(w.ids[0]), range(37, 100, w.ids[0]));
+  await flush();
+  void one.history.loadOlder(w.ids[0], () => true);
+  const older = w.last(w.ids[0]);
+  assert.equal(older.before_daemon_seq, 37);
+  // A second tab opens the chat, and its read finds rows the first never got.
+  const two = w.tab();
+  w.reply(w.last(w.ids[0]), range(237, 300, w.ids[0]));
+  await flush();
+  w.reply(older, range(1, 36, w.ids[0]));
+  await flush();
+  for (const tab of [one, two]) assert.deepEqual(tab.seqs(w.ids[0]), seqs(237, 300));
+  void one.history.loadOlder(w.ids[0], () => true);
+  assert.equal(w.last(w.ids[0]).before_daemon_seq, 237);
+});
+
+test('(h) a chunked reply from a daemon without a resume cursor replaces the same way', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  const request = w.last(w.ids[0]);
+  assert.equal(request.after_daemon_seq, undefined);
+  for (const chunk of [range(257, 300, w.ids[0]), range(237, 256, w.ids[0])]) {
+    w.socket().emit('message', JSON.stringify({ type: 'request_stream_events.chunk', stream_id: w.ids[0], events: chunk, complete: false, request_id: request.request_id }));
+  }
+  w.reply(request, []);
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(237, 300));
+  void tab.history.loadOlder(w.ids[0], () => true);
+  assert.equal(w.last(w.ids[0]).before_daemon_seq, 237);
+});
