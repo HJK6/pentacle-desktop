@@ -32,6 +32,8 @@ if name == 'npm':
  if s.get('mutate_profile'):
   target=pathlib.Path(s['profile_target']); target.write_text(target.read_text()+' '); s['mutate_profile']=False; p.write_text(json.dumps(s))
  d=pathlib.Path.cwd()/'renderer/dist/web/next'; d.mkdir(parents=True,exist_ok=True); (d/'index.html').write_text('<!--PENTACLE_CONFIG-->')
+ if s.get('probe_release'):
+  (d.parent/'build-commit.json').write_text(json.dumps({'schema_version': 1, 'build_commit': (pathlib.Path.cwd()/'build-sha.txt').read_text().strip(), 'min_protocol_version': 2, 'max_protocol_version': 2}))
  import shutil
  server=pathlib.Path.cwd()/'server'; server.mkdir(exist_ok=True)
  shutil.copyfile(pathlib.Path(sys.argv[0]).resolve().parent.parent/'fixture-validator.py',server/'index.js')
@@ -56,6 +58,12 @@ if name == 'launchctl':
    print('fixture job verification failed',file=sys.stderr); sys.exit(74)
   if s.get('drop_profile_on_print'):
    pathlib.Path(s['profile_target']).unlink(); s['drop_profile_on_print']=False; p.write_text(json.dumps(s))
+  if s['job'] and 'exiting' in s:
+   if s['exiting'] <= 0:
+    s['job']=False; del s['exiting']; p.write_text(json.dumps(s)); sys.exit(113)
+   s['exiting']-=1; p.write_text(json.dumps(s))
+   if s.get('foreign_after_bootout'):
+    print('path = '+s['plist']); print('/foreign/server/index.js'); print('pid = 999'); sys.exit(0)
   if not s['job']: sys.exit(113)
   print('path = '+s['plist']); print(s['program'])
   if s.get('hide_pid'): print('fixture service verification failed',file=sys.stderr)
@@ -100,7 +108,8 @@ if name == 'launchctl':
     import signal
     try: os.kill(s['pid'],signal.SIGTERM)
     except ProcessLookupError: pass
-   s['job']=False
+   if s.get('exiting_prints'): s['exiting']=s['exiting_prints']
+   else: s['job']=False
   else: sys.exit(9)
 elif name == 'tailscale':
  if a[:2] == ['serve','status']:
@@ -200,6 +209,178 @@ p.write_text(json.dumps(s))
         state['foreign'] = {'job': True, 'mapping': True, 'listener': True}; state['mutations'] = []
         self.state.write_text(json.dumps(state))
         self.assertEqual(observed, {'job': False, 'mapping': False, 'listener': True})
+
+    @unittest.skipUnless(sys.platform == 'darwin' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted',
+                         'requires a disposable hosted macOS login domain')
+    def test_native_bootout_allows_owned_job_to_finish_exiting(self):
+        import uuid
+        config = json.loads(self.config.read_text())
+        config.update(label='example.rehearsal.' + uuid.uuid4().hex, launchctl='/bin/launchctl',
+                      lsof='/usr/sbin/lsof')
+        self.config.write_text(json.dumps(config))
+        target = f"gui/{os.getuid()}/{config['label']}"
+        def service(command):
+            return subprocess.run([config['launchctl'], command, target], capture_output=True).returncode
+        self.assertEqual(service('print'), 113, 'unique fixture label must start absent')
+        # The build stand-in copies this file into the disposable release as its server.
+        (self.root/'fixture-validator.py').write_text(
+            'import json, os, signal, socket, time\n'
+            'from pathlib import Path\n'
+            'config = json.loads(Path(os.environ["PENTACLE_DESKTOP_CONFIG"]).read_text())\n'
+            'def stop(*args):\n'
+            '    time.sleep(2)\n'
+            '    raise SystemExit(0)\n'
+            'signal.signal(signal.SIGTERM, stop)\n'
+            'with socket.socket() as listener:\n'
+            '    listener.bind((config["bind"], config["port"]))\n'
+            '    listener.listen()\n'
+            '    signal.pause()\n')
+        try:
+            installed = self.run_release('install')
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertEqual(service('print'), 0)
+            first = self.run_release('rollback')
+            journal = self.root/'.desktop-rollback-log.jsonl'
+            rows = [json.loads(row) for row in journal.read_text().splitlines()]
+            # Command status precedes the wrapper status for each rollback step.
+            for step in ('job_remove', 'job_verify'):
+                observed = [row['exit_status'] for row in rows if row['step'] == step]
+                self.assertTrue(observed, step)
+                print(step, 'command and step exit statuses', observed, flush=True)
+            deadline = time.monotonic() + 15
+            while (settled := service('print')) == 0 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(settled, 113, 'real job must reach verified absence')
+            print('settled print status', settled, flush=True)
+            if first.returncode:
+                self.assertIn('job_verify failed: service rollback not verified', first.stderr)
+                self.assertFalse(self.read_state()['mapping'])
+                resumed = self.run_release('rollback')
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                self.assertFalse((self.root/'.desktop-release-state.json').exists())
+                print('fresh rollback after settled absence passed', flush=True)
+            self.assertEqual(first.returncode, 0,
+                             'first rollback must wait for confirmed job absence: ' + first.stderr)
+        finally:
+            if service('print') == 0:
+                service('bootout')
+
+    @unittest.skipUnless(sys.platform == 'darwin' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted',
+                         'requires a disposable hosted macOS login domain')
+    def test_native_install_after_probe_and_one_command_rollback(self):
+        import uuid
+        node = shutil.which('node'); self.assertTrue(node)
+        config = json.loads(self.config.read_text())
+        config.update(label='example.rehearsal.' + uuid.uuid4().hex, launchctl='/bin/launchctl', lsof='/usr/sbin/lsof', node=node)
+        self.config.write_text(json.dumps(config))
+        target = f"gui/{os.getuid()}/{config['label']}"
+        def service(command):
+            return subprocess.run([config['launchctl'], command, target], capture_output=True).returncode
+        self.assertEqual(service('print'), 113, 'unique fixture label must start absent')
+        # The disposable release carries the real probe and the files its after readback inspects.
+        files = {'scripts/desktop-probe.cjs': pathlib.Path(__file__).with_name('desktop-probe.cjs').read_text(),
+                 'main/chat_stream_client.js': 'module.exports={init(){}};\n',
+                 'config/pentacle-daemon-pin.json': json.dumps({'repository': 'HJK6/pentacle', 'commit': 'c'*40}),
+                 'server/private_dashboards.js': 'module.exports={catalogAllowlist:c=>new Map([["web/sample.js",c.expected]])};\n',
+                 'config-loader.js': "module.exports={loadConfig:()=>({config:{appName:'Rehearsal'},warnings:[]})};\n"}
+        for name, text in files.items():
+            (self.repo/name).parent.mkdir(parents=True, exist_ok=True); (self.repo/name).write_text(text)
+        subprocess.run(['git', 'add', '.'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'probe rehearsal fixture'], cwd=self.repo, check=True)
+        self.sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        (self.catalog/'v1'/'web').mkdir(parents=True)
+        (self.catalog/'v1'/'catalog.json').write_text(json.dumps({'expected': hashlib.sha256(b'sample').hexdigest()}))
+        (self.catalog/'v1'/'web'/'sample.js').write_text('sample')
+        # Server that keeps exiting for two seconds after the service manager stops it.
+        (self.root/'fixture-validator.py').write_text(
+            "const fs=require('node:fs'),net=require('node:net');\n"
+            "const c=JSON.parse(fs.readFileSync(process.env.PENTACLE_DESKTOP_CONFIG,'utf8'));\n"
+            "net.createServer(s=>s.destroy()).listen(c.port,c.bind);\n"
+            "process.on('SIGTERM',()=>setTimeout(()=>process.exit(0),2000));\n")
+        state = self.read_state(); state['probe_release'] = True; self.state.write_text(json.dumps(state))
+        # Prior web/daemon and published observations are controlled; job, listener and release tree are real.
+        preload = self.root/'controlled-serving.cjs'
+        preload.write_text(r"""
+const {EventEmitter}=require('node:events'); const fs=require('node:fs'); const path=require('node:path');
+const configPath=process.env.REHEARSAL_CONFIG, config=JSON.parse(fs.readFileSync(configPath,'utf8')), desktop=new URL(config.origin).origin;
+const child=require('node:child_process'); const original=child.execFileSync;
+child.execFileSync=(program,args,options)=>{
+ if(program==='ps') return '123 node /example/release/server --profile demo\n456 python /example/services/chat-stream-v2/main.py --db fixture\n';
+ if(args.includes('-F')) return args.includes('123')?'p123\nn127.0.0.1:34567\n':'p456\nn127.0.0.1:23456\n';
+ if(args[0]==='serve'&&args[1]==='status'){const s=JSON.parse(original(program,args,options));s.TCP['443']={HTTPS:true};s.Web['prior.example:443']={Handlers:{'/':{Proxy:'http://127.0.0.1:34567'}}};return JSON.stringify(s);}
+ if(args[0]==='status') return JSON.stringify({Self:{TailscaleIPs:['192.0.2.1']}});
+ return original(program,args,options);
+};
+function release(){const s=JSON.parse(fs.readFileSync(path.join(path.dirname(configPath),'.desktop-release-state.json')));return {sha:s.sha,app:path.join(config.release_root,s.sha,'app')};}
+function health(origin){
+ if(origin!==desktop) return {ok:true,release_sha:'a'.repeat(40),build_id:'b'.repeat(16),min_protocol_version:2,max_protocol_version:2};
+ const r=release(), m=JSON.parse(fs.readFileSync(path.join(r.app,'renderer/dist/web/build-commit.json')));
+ return {ok:true,release_sha:r.sha,build_id:'e'.repeat(16),min_protocol_version:m.min_protocol_version,max_protocol_version:m.max_protocol_version};
+}
+function respond(target){
+ const url=new URL(String(target)), route=url.pathname;
+ if(route==='/api/health') return [200,JSON.stringify(health(url.origin))];
+ if(route==='/api/designs') return [200,JSON.stringify({projects:[{id:'fixture'}]})];
+ if(route.startsWith('/dashboards/private/')) return [200,'sample'];
+ const r=release(), probe=require(process.env.REHEARSAL_PROBE);
+ const publicConfig=probe.expectedPublicConfig(require(path.join(r.app,'config-loader.js')).loadConfig(),health(url.origin),require('node:os').hostname(),process.platform);
+ if(route==='/api/config') return [200,JSON.stringify(publicConfig)];
+ if(route==='/next/'){
+  if(process.env.CONTROL_WRONG_ASSET) return [200,'wrong'];
+  const entry=fs.readFileSync(path.join(r.app,'renderer/dist/web/next/index.html'),'utf8');
+  return [200,entry.replace('<!--PENTACLE_CONFIG-->',`<script>window.__PENTACLE_CONFIG__=${JSON.stringify(publicConfig).replace(/</g,'\\u003c')};</script>`)];
+ }
+ return [200,fs.readFileSync(path.join(r.app,'renderer/dist/web',route.slice(1)))];
+}
+require('node:https').get=(target,options,callback)=>{const req=new EventEmitter();req.destroy=()=>{};process.nextTick(()=>{const [status,body]=respond(target);const res=new EventEmitter();res.statusCode=status;callback(res);process.nextTick(()=>{res.emit('data',Buffer.from(body));res.emit('end');});});return req;};
+require('node:http').get=(options,callback)=>{const req=new EventEmitter();req.destroy=()=>{};process.nextTick(()=>{const h=options.headers||{};const res=new EventEmitter();res.resume=()=>{};res.statusCode=h['tailscale-user-login']===config.allowed_login&&h['x-forwarded-for']?200:401;callback(res);});return req;};
+class Socket extends EventEmitter {static OPEN=1;constructor(target,options){super();const url=new URL(String(target)), wrong=options.origin!=='https://'+url.host;this.readyState=wrong?0:1;
+ process.nextTick(()=>wrong?this.emit('unexpected-response',{},{statusCode:403,resume(){}}):this.emit('open'));}
+ send(){process.nextTick(()=>this.emit('message',Buffer.from(JSON.stringify({id:1,ok:true,result:{connected:true,runtime_sha:'d'.repeat(40),sessions:[]}}))));}close(){}terminate(){}}
+const Module=require('node:module');const load=Module._load;
+Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socket};return load.call(this,name,parent,isMain);};
+""")
+        self.env.update(NODE_OPTIONS='--require='+str(preload), REHEARSAL_CONFIG=str(self.config), REHEARSAL_PROBE=str(self.repo/'scripts/desktop-probe.cjs'))
+        def probe(*args, script=self.repo/'scripts/desktop-probe.cjs', **extra):
+            result = subprocess.run([node, str(script), *args], env=dict(self.env, **extra), cwd=self.repo, capture_output=True, text=True)
+            return result.returncode, json.loads(result.stdout)
+        receipt = self.root/'before-receipt.json'
+        try:
+            status, before = probe('before', str(self.config))
+            self.assertEqual((status, before['ok'], before['live']), (0, True, True), before)
+            receipt.write_text(json.dumps(before)); receipt.chmod(0o600)
+            installed = self.run_release('install')
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertEqual(service('print'), 0)
+            released_probe = self.root/'releases'/self.sha/'app/scripts/desktop-probe.cjs'
+            status, after = probe('after', str(self.config), str(receipt), self.sha, script=released_probe)
+            self.assertEqual(status, 0, after); self.assertTrue(after['ok'], after)
+            self.assertTrue(all(after['verdicts'].values()), after)
+            self.assertEqual(after['runtime_sha'], before['runtime_sha']); self.assertNotEqual(after['runtime_sha'], 'c'*40)
+            print('REHEARSAL_A install_after_probe=pass daemonIdentity=%s processBinding=%s serving_differs_from_pin=true'
+                  % (after['verdicts']['daemonIdentity'], after['verdicts']['processBinding']), flush=True)
+            status, forced = probe('after', str(self.config), str(receipt), self.sha, script=released_probe, CONTROL_WRONG_ASSET='1')
+            self.assertEqual((status, forced['ok'], forced['verdicts']['assets']), (1, False, False), forced)
+            self.assertTrue(forced['verdicts']['daemonIdentity'])
+            rollback = self.run_release('rollback')
+            self.assertEqual(rollback.returncode, 0, rollback.stderr); self.assertIn('rollback pass', rollback.stdout)
+            rows = [json.loads(row) for row in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+            bootouts = [row for row in rows if row.get('step') == 'job_remove']
+            verify = [row['exit_status'] for row in rows if row.get('step') == 'job_verify']
+            self.assertEqual(len(bootouts), 2, 'one bootout command row and one step row'); self.assertIn(113, verify)
+            self.assertEqual(service('print'), 113)
+            self.assertFalse((self.root/'desktop.plist').exists()); self.assertFalse((self.root/'releases').exists())
+            self.assertFalse((self.root/'.desktop-release-state.json').exists()); self.assertFalse(self.read_state()['mapping'])
+            with socket.socket() as sock: sock.bind(('127.0.0.1', self.port))
+            status, restored = probe('before', str(self.config))
+            self.assertEqual(status, 0, restored)
+            for key in ('web', 'daemon', 'runtime_sha', 'design_sha256', 'config_fingerprint', 'desktop_preimage'):
+                self.assertEqual(restored[key], before[key], key)
+            print('REHEARSAL_B forced_after_probe=fail rollback=pass job_verify_statuses=%s restored_to_preinstall_receipt=true continuity=pass'
+                  % verify, flush=True)
+        finally:
+            if service('print') == 0:
+                service('bootout')
 
     def test_install_and_put_back(self):
         result = self.run_release('install')
@@ -545,6 +726,43 @@ p.write_text(json.dumps(s))
         self.assertIn('job_remove', result.stderr)
         records=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
         self.assertTrue(any(row.get('step') == 'job_remove' and row.get('exit_status') == 113 and 'fixture still present' in row.get('stderr','') for row in records))
+
+    def rollback_with_exiting_job(self, upgrade=False, **flags):
+        if upgrade: self.upgrade_for_profile_check()
+        else: self.assertEqual(self.run_release('install').returncode, 0)
+        state=self.read_state(); state.update(flags); self.state.write_text(json.dumps(state))
+        result=self.run_release('rollback')
+        bootouts=[m for m in self.read_state().get('mutations', []) if m[:2] == ['launchctl', 'bootout']]
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        return result, bootouts, [row['exit_status'] for row in rows if row.get('step') == 'job_verify']
+
+    def test_rollback_waits_for_exiting_job_without_second_bootout(self):
+        result, bootouts, verify = self.rollback_with_exiting_job(exiting_prints=3)
+        self.assertEqual(len(bootouts), 1, 'rollback must not issue a second bootout')
+        self.assertEqual(verify[:3], [0, 0, 0]); self.assertIn(113, verify)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.read_state()['job']); self.assertFalse((self.root/'.desktop-release-state.json').exists())
+
+    def test_upgrade_rollback_waits_for_exiting_job_without_second_bootout(self):
+        result, bootouts, verify = self.rollback_with_exiting_job(upgrade=True, exiting_prints=3)
+        self.assertEqual(len(bootouts), 1, 'rollback must not issue a second bootout')
+        self.assertIn(113, verify)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.read_state()['job']); self.assertTrue(self.read_state()['mapping'])
+
+    def test_rollback_job_verify_deadline_fails_closed(self):
+        result, bootouts, verify = self.rollback_with_exiting_job(exiting_prints=10**6)
+        self.assertNotEqual(result.returncode, 0, 'persistent presence must fail job_verify')
+        self.assertIn('job_verify failed: service rollback not verified', result.stderr)
+        self.assertEqual(len(bootouts), 1, 'rollback must not issue a second bootout')
+        self.assertNotIn(113, verify); self.assertTrue((self.root/'.desktop-release-state.json').exists())
+
+    def test_rollback_job_verify_foreign_descriptor_fails_closed(self):
+        result, bootouts, verify = self.rollback_with_exiting_job(exiting_prints=3, foreign_after_bootout=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('job_verify failed: service ownership verification failed', result.stderr)
+        self.assertEqual(len(bootouts), 1, 'rollback must not issue a second bootout')
+        self.assertEqual(verify, [0, 1]); self.assertTrue((self.root/'.desktop-release-state.json').exists())
 
     def assert_rollback_fault_logged(self, flag, step, status, marker):
         self.assertEqual(self.run_release('install').returncode, 0)

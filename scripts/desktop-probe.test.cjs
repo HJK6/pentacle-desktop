@@ -370,6 +370,28 @@ test('post readback checks every surface without exposing paths or data', async 
     assert.equal(changedCurrent.ok, false); assert.equal(changedCurrent.verdicts.priorServicesUnchanged, false);
     await assert.rejects(() => runProbe(['after', configPath, baselinePath, sha], { ...io, targetListeners: () => ['999'] }), error => error.verdict === 'desktopPreimage');
 
+    const servingIO = { ...io, snapshot: async (_origin, wrong) => wrong ? true :
+      { connected: true, runtime_sha: 'd'.repeat(40), sessions: [] } };
+    const servingBefore = { ...baseline, ...await captureCurrent(servingIO, profile.chatStream.url) };
+    fs.writeFileSync(baselinePath, JSON.stringify(servingBefore));
+    const servingAfter = await runProbe(['after', configPath, baselinePath, sha], servingIO);
+    assert.notEqual(servingAfter.runtime_sha, runtime, 'fixture must exercise a runtime beyond the CI pin');
+    assert.equal(servingAfter.daemon, servingBefore.daemon);
+    assert.equal(servingAfter.verdicts.priorServicesUnchanged, true);
+    assert.equal(servingAfter.verdicts.daemonIdentity, true,
+      'connected desktop snapshot matching the unchanged serving daemon must pass daemonIdentity');
+    const desktopSnapshot = value => ({ ...servingIO, snapshot: async (origin, wrong) => wrong ? true : origin === config.origin ? value : servingIO.snapshot(origin) });
+    for (const [label, value] of [['unrelated', { connected: true, runtime_sha: 'e'.repeat(40), sessions: [] }],
+      ['disconnected', { connected: false, runtime_sha: 'd'.repeat(40), sessions: [] }],
+      ['malformed', { connected: true, runtime_sha: 'd'.repeat(40), sessions: {} }]]) {
+      const rejected = await runProbe(['after', configPath, baselinePath, sha], desktopSnapshot(value));
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.verdicts.daemonIdentity, false, label + ' desktop snapshot must fail daemonIdentity');
+    }
+    const drifted = await runProbe(['after', configPath, baselinePath, sha], { ...servingIO,
+      snapshot: async (_origin, wrong) => wrong ? true : { connected: true, runtime_sha: 'e'.repeat(40), sessions: [] } });
+    assert.equal(drifted.verdicts.daemonIdentity, false, 'drifted serving runtime must fail daemonIdentity');
+
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
