@@ -27,6 +27,14 @@ function newTailRows(items, previousTail) {
 function createChatHistory({ cc, store, onChange, logger = console, setTimer }) {
   const state = { connected: false, eventsLoadedFor: new Set(), historyLoads: {}, historyPaging: {} };
   let focused = [];
+  // Every latest read records what this tab held when it was sent, which the
+  // store's replace-or-merge decision compares the page with.
+  const reads = {
+    requestStreamEvents(args) {
+      if (!Number.isFinite(args?.beforeDaemonSeq)) store.noteHistoryRead?.(String(args?.streamId || ''));
+      return cc.requestStreamEvents(args);
+    },
+  };
   const select = (id, visibleCount) => store.selectSessionDetail(id, { visibleCount, includeDraft: false });
   const held = id => hasRows(select(id, FIRST_ROWS), () => select(id, 'all'));
   const forget = id => {
@@ -38,6 +46,9 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
   };
 
   function restart() {
+    // Streams this tab holds but does not read now still compare a later read
+    // with what they held at this reconnect.
+    store.noteHistoryRead?.();
     state.eventsLoadedFor.clear();
     state.historyLoads = {};
     for (const id of focused) ensure(id);
@@ -45,12 +56,12 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
 
   function ensure(id) {
     if (!id || !state.connected) return;
-    lazy.ensureChatEventsLoaded(state, id, cc, logger, { onChange });
+    lazy.ensureChatEventsLoaded(state, id, reads, logger, { onChange });
     const load = state.historyLoads[id];
     if (!load || load.status === 'loading' || load.settled) return;
     const rows = held(id);
     if (load.status === 'loaded' && (rows || load.completeEmpty)) { load.settled = true; return; }
-    lazy.scheduleHistoryRetry(state, id, cc, logger, {
+    lazy.scheduleHistoryRetry(state, id, reads, logger, {
       hasRows: rows, onChange, setTimer,
       stillNeeded: stream => focused.includes(stream) && (state.historyLoads[stream]?.status === 'error' || !held(stream)),
     });
@@ -72,6 +83,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
     // A new connection may have missed events, so every load starts over.
     setConnected(connected) {
       if (state.connected === !!connected) return;
+      if (!connected) store.noteHistoryRead?.();
       state.connected = !!connected;
       restart();
     },
@@ -82,7 +94,7 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
     },
     retry(id) {
       if (!id || !state.connected) return;
-      lazy.ensureChatEventsLoaded(state, id, cc, logger, { retry: true, onChange });
+      lazy.ensureChatEventsLoaded(state, id, reads, logger, { retry: true, onChange });
     },
     status(id) {
       if (state.connected && (state.historyLoads[id]?.settled || state.historyLoads[id]?.completeEmpty)) return { message: '', retry: false };
@@ -90,9 +102,18 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
       const status = lazy.chatHistoryStatus({ connected: state.connected, load: state.historyLoads[id], hasRows: rows, hasRendered: true });
       return rows && !status.retry ? { message: '', retry: false } : status;
     },
+    // A latest page that replaced this tab's rows leaves nothing below it, so
+    // older pages start again from its oldest row.
+    frame(frame) {
+      if (frame?.type !== 'stream_events' || !frame.stream_id) return;
+      const floor = store.takeHistoryReplace?.(frame.stream_id);
+      if (floor === undefined) return;
+      lazy.applyReplacePaging(state, frame.stream_id, floor);
+      onChange?.(frame.stream_id);
+    },
     hasOlder: id => lazy.historyHasOlder(state, id),
     loadingOlder: id => !!state.historyPaging[id]?.loading,
-    loadOlder: (id, hasNewRows, stillWanted) => lazy.requestOlderHistory(state, id, cc, logger, {
+    loadOlder: (id, hasNewRows, stillWanted) => lazy.requestOlderHistory(state, id, reads, logger, {
       onChange, hasNewRows, expand: stream => store.setHistoryExpanded?.(stream),
       stillWanted: stream => focused.includes(stream) && (!stillWanted || stillWanted(stream)),
     }),

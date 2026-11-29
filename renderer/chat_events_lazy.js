@@ -78,6 +78,14 @@ function recordInitialPaging(streamState, id, reply) {
   };
 }
 
+// A replace sets older paging to start from its floor, and a walk still running
+// on the old paging stops at its next page.
+function applyReplacePaging(streamState, streamId, floor) {
+  const paging = streamState.historyPaging || (streamState.historyPaging = {});
+  const cursor = Number.isInteger(floor) ? floor : null;
+  paging[String(streamId)] = { cursor, exhausted: cursor === null, loading: false, paged: false };
+}
+
 function historyHasOlder(streamState, streamId) {
   const paging = streamState?.historyPaging?.[String(streamId || '')];
   return !!paging && !paging.exhausted;
@@ -225,4 +233,5 @@ module.exports = {
   HISTORY_PAGE_EVENTS,
   historyHasOlder,
   requestOlderHistory,
+  applyReplacePaging,
 };
