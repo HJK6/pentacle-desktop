@@ -318,7 +318,10 @@ test('post readback checks every surface without exposing paths or data', async 
     const entry = '<head><!--PENTACLE_CONFIG--></head>', publicConfig = expectedPublicConfig({config: profile, warnings: []}, {build_id: 'b'.repeat(16)}, require('node:os').hostname(), process.platform);
     const served = entry.replace('<!--PENTACLE_CONFIG-->', `<script>window.__PENTACLE_CONFIG__=${JSON.stringify(publicConfig)};</script>`);
     fs.writeFileSync(path.join(app, 'renderer/dist/web/next/index.html'), entry);
-    fs.writeFileSync(path.join(release, 'asset-manifest.json'), JSON.stringify({ 'next/index.html': digest(entry) }));
+    const designEmbed = '<main>design fixture</main>', forgeEmbed = '<main>forge fixture</main>';
+    fs.writeFileSync(path.join(release, 'asset-manifest.json'), JSON.stringify({
+      'next/index.html': digest(entry), 'next/design-embed.html': digest(designEmbed), 'next/forge-embed.html': digest(forgeEmbed),
+    }));
     fs.writeFileSync(config.plist, 'owned plist', { mode: 0o600 });
     const state = { phase: 'active', sha, config_sha256: configFingerprint(config), root_inode: String(fs.statSync(config.release_root, { bigint: true }).ino),
       release_inode: String(fs.statSync(release, { bigint: true }).ino), release_digest: 'b'.repeat(64), plist_sha256: digest('owned plist'), profile_sha256: digest(fs.readFileSync(profilePath)) };
@@ -332,8 +335,10 @@ test('post readback checks every surface without exposing paths or data', async 
     const io = { processes: () => rows, listeners: pid => pid === '123' ? 'p123\nn127.0.0.1:34567\n' : 'p456\nn127.0.0.1:23456\n',
       publications: () => status, health: async () => health, snapshot: async (_, wrong) => wrong ? true : { connected: true, runtime_sha: runtime, sessions: [] },
       job: () => job, targetListeners: () => ['789'], treeDigest: () => 'b'.repeat(64), unauthorized: async () => true, localConfig: () => ({config: profile, warnings: []}),
-      get: async (_, route) => ({ status: 200, body: Buffer.from(route === '/api/config' ? JSON.stringify(publicConfig) :
-        route === '/next/' ? served : route === '/api/designs' ? JSON.stringify({ projects: [{ id: 'fixture' }] }) : 'sample') }) };
+      get: async (_, route) => ({ status: ['/next/design-embed.html', '/next/forge-embed.html'].includes(route) ? 404 : 200,
+        body: Buffer.from(route === '/api/config' ? JSON.stringify(publicConfig) : route === '/next/' ? served :
+          route === '/next/embed/design' ? designEmbed : route === '/next/embed/forge' ? forgeEmbed :
+          route === '/api/designs' ? JSON.stringify({ projects: [{ id: 'fixture' }] }) : 'sample') }) };
     const baseline = { ok: true, ...(await captureCurrent(io, profile.chatStream.url)), design_sha256: digest(JSON.stringify({ projects: [{ id: 'fixture' }] })), config_fingerprint: configFingerprint(config), desktop_preimage: digest(JSON.stringify([configFingerprint(config), 'absent'])) };
     const baselinePath = path.join(root, 'baseline.json'); fs.writeFileSync(baselinePath, JSON.stringify(baseline), { mode: 0o600 });
     const invalidBaseline = { ...baseline }; delete invalidBaseline.ok; fs.writeFileSync(baselinePath, JSON.stringify(invalidBaseline));
@@ -344,7 +349,7 @@ test('post readback checks every surface without exposing paths or data', async 
     await assert.rejects(() => runProbe(['after', configPath, baselinePath, sha], io), error => error.verdict === 'baseline');
     fs.writeFileSync(baselinePath, JSON.stringify(baseline));
     const result = await runProbe(['after', configPath, baselinePath, sha], io);
-    assert.equal(result.ok, true); assert.equal(JSON.stringify(result).includes(root), false); assert.equal(JSON.stringify(result).includes('example'), false);
+    assert.equal(result.ok, true, 'asset probe must use the intended embed routes'); assert.equal(JSON.stringify(result).includes(root), false); assert.equal(JSON.stringify(result).includes('example'), false);
     fs.writeFileSync(baselinePath, JSON.stringify({ ...baseline, design_sha256: 'f'.repeat(64) }));
     const wrongDesign = await runProbe(['after', configPath, baselinePath, sha], io);
     assert.equal(wrongDesign.ok, false); assert.equal(wrongDesign.verdicts.privateData, false);
@@ -411,4 +416,83 @@ test('expected public config is derived locally and strips private inputs', () =
   assert.deepEqual(result.dashboards, { id: 'fixture' });
   assert.equal(result.buildId, 'a'.repeat(16));
   assert.equal(JSON.stringify(result).includes('/private/'), false);
+});
+
+test('continuity readback compares both existing service identities to the private before receipt', async () => {
+  const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const { runProbe, captureCurrent } = require('./desktop-probe.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-continuity-'));
+  try {
+    const profilePath = path.join(root, 'profile.js'), configPath = path.join(root, 'config.json'), beforePath = path.join(root, 'before.json');
+    fs.writeFileSync(profilePath, 'module.exports = {"chatStream":{"url":"ws://127.0.0.1:23456"}};\n', { mode: 0o600 });
+    fs.writeFileSync(configPath, JSON.stringify({ identity: 'tailscale', profile: profilePath }), { mode: 0o600 });
+    const rows = '123 node /example/release/server --profile demo\n456 python /example/services/chat-stream-v2/main.py --db fixture\n';
+    const status = { TCP: { 443: { HTTPS: true } }, Web: { 'example.com:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:34567' } } } } };
+    const io = { processes: () => rows, listeners: pid => pid === '123' ? 'p123\nn127.0.0.1:34567\n' : 'p456\nn127.0.0.1:23456\n',
+      publications: () => status, health: async () => ({ ok: true, release_sha: 'a'.repeat(40), build_id: 'b'.repeat(16), min_protocol_version: 2, max_protocol_version: 2 }),
+      snapshot: async () => ({ connected: true, runtime_sha: 'c'.repeat(40) }) };
+    const before = { ok: true, ...(await captureCurrent(io, 'ws://127.0.0.1:23456')) };
+    fs.writeFileSync(beforePath, JSON.stringify(before), { mode: 0o600 });
+    assert.deepEqual(await runProbe(['continuity', configPath, beforePath], io), { ok: true, verdicts: { continuity: true } });
+    const changed = { ...io, snapshot: async () => ({ connected: true, runtime_sha: 'd'.repeat(40) }) };
+    assert.deepEqual(await runProbe(['continuity', configPath, beforePath], changed), { ok: false, verdicts: { continuity: false } });
+    const missingDaemon = { ...io, processes: () => '123 node /example/release/server --profile demo\n' };
+    assert.deepEqual(await runProbe(['continuity', configPath, beforePath], missingDaemon), { ok: false, verdicts: { continuity: false } });
+    fs.unlinkSync(profilePath);
+    await assert.rejects(() => runProbe(['continuity', configPath, beforePath], io));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('continuity command preserves nested stderr for the private transaction journal', () => {
+  const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const { createIO } = require('./desktop-probe.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-stderr-')), oldPath = process.env.PATH;
+  try {
+    const command = path.join(root, 'ps');
+    fs.writeFileSync(command, '#!/bin/sh\necho fixture-nested-stderr >&2\nexit 71\n', { mode: 0o700 });
+    process.env.PATH = root;
+    assert.throws(() => createIO({}).processes(), error => String(error.stderr || '').includes('fixture-nested-stderr'), 'nested-failure-stderr');
+  } finally { process.env.PATH = oldPath; fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('continuity forwards stderr from a successful nested command to its own stderr', () => {
+  const child = require('node:child_process'); const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-stderr-ok-'));
+  try {
+    fs.writeFileSync(path.join(root, 'ps'), '#!/bin/sh\necho fixture-success-stderr >&2\necho fixture-success-stdout\nexit 0\n', { mode: 0o700 });
+    const script = `const { createIO } = require(${JSON.stringify(path.join(__dirname, 'desktop-probe.cjs'))}); process.stdout.write(createIO({}, true).processes());`;
+    const result = child.spawnSync(process.execPath, ['-e', script], { env: { ...process.env, PATH: root }, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /fixture-success-stdout/, 'nested-success-stdout');
+    assert.match(result.stderr, /fixture-success-stderr/, 'nested-success-stderr');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('continuity separates observed loss of the existing services from observations that could not be obtained', async () => {
+  const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const { runProbe, captureCurrent } = require('./desktop-probe.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-loss-'));
+  try {
+    const profilePath = path.join(root, 'profile.js'), configPath = path.join(root, 'config.json'), beforePath = path.join(root, 'before.json');
+    fs.writeFileSync(profilePath, 'module.exports = {"chatStream":{"url":"ws://127.0.0.1:23456"}};\n', { mode: 0o600 });
+    fs.writeFileSync(configPath, JSON.stringify({ identity: 'tailscale', profile: profilePath }), { mode: 0o600 });
+    const rows = '123 node /example/release/server --profile demo\n456 python /example/services/chat-stream-v2/main.py --db fixture\n';
+    const status = { TCP: { 443: { HTTPS: true } }, Web: { 'example.com:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:34567' } } } } };
+    const io = { processes: () => rows, listeners: pid => pid === '123' ? 'p123\nn127.0.0.1:34567\n' : 'p456\nn127.0.0.1:23456\n',
+      publications: () => status, health: async () => ({ ok: true, release_sha: 'a'.repeat(40), build_id: 'b'.repeat(16), min_protocol_version: 2, max_protocol_version: 2 }),
+      snapshot: async () => ({ connected: true, runtime_sha: 'c'.repeat(40) }) };
+    fs.writeFileSync(beforePath, JSON.stringify({ ok: true, ...(await captureCurrent(io, 'ws://127.0.0.1:23456')) }), { mode: 0o600 });
+    const run = changed => runProbe(['continuity', configPath, beforePath], { ...io, ...changed }).catch(error => ({ threw: error.verdict || String(error.message) }));
+    assert.deepEqual(await run({}), { ok: true, verdicts: { continuity: true } }, 'loss-control-pass');
+    assert.deepEqual(await run({ snapshot: async () => ({ connected: false, runtime_sha: 'c'.repeat(40) }) }),
+      { ok: false, verdicts: { continuity: false, daemonConnected: false } }, 'loss-disconnected');
+    assert.deepEqual(await run({ publications: () => ({ TCP: {}, Web: {} }) }),
+      { ok: false, verdicts: { continuity: false, publication: false } }, 'loss-empty-tables');
+    for (const [name, changed] of [['snapshot-throws', { snapshot: async () => { throw new Error('socket failed'); } }],
+      ['snapshot-without-state', { snapshot: async () => ({}) }], ['publications-throws', { publications: () => { throw new Error('unavailable'); } }],
+      ['publications-malformed', { publications: () => ({}) }]]) {
+      assert.deepEqual(await run(changed), { threw: 'priorServices' }, 'unobtainable-' + name);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

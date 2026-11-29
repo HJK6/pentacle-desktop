@@ -131,18 +131,28 @@ function currentOrigin(status, port) {
     return status.TCP[publicPort]?.HTTPS === true && url.pathname === '/' && !url.username && !url.password && !url.search && !url.hash ? url.origin : null;
   } catch (_) { return null; }
 }
+class ObservedContinuityFailure extends Error {
+  constructor(message, check) { super(message); this.check = check; }
+}
+function publicationsEmpty(status) {
+  return Boolean(status?.TCP && typeof status.TCP === 'object' && status.Web && typeof status.Web === 'object' &&
+    !Object.keys(status.TCP).length && !Object.keys(status.Web).length);
+}
 async function captureCurrent(io, daemonUrl, includeDesign = false) {
   const services = serviceProcesses(await io.processes());
-  if (!services) throw new Error('current service identity unavailable');
+  if (!services) throw new ObservedContinuityFailure('current service identity unavailable');
   const webPort = listenerPort(await io.listeners(services.web.pid));
   const parsed = new URL(daemonUrl);
   if (!['ws:', 'wss:'].includes(parsed.protocol)) throw new Error('daemon identity unavailable');
   const daemonPort = Number(parsed.port || (parsed.protocol === 'wss:' ? 443 : 80));
   if (!webPort || !listenerHasPort(await io.listeners(services.daemon.pid), daemonPort)) throw new Error('current service listener unavailable');
-  const origin = currentOrigin(await io.publications(), webPort);
+  const publications = await io.publications();
+  if (publicationsEmpty(publications)) throw new ObservedContinuityFailure('current service publication absent', 'publication');
+  const origin = currentOrigin(publications, webPort);
   if (!origin) throw new Error('current service publication unavailable');
   const health = await io.health(origin);
   const snapshot = await io.snapshot(origin);
+  if (snapshot?.connected === false) throw new ObservedContinuityFailure('current daemon disconnected', 'daemonConnected');
   if (health?.ok !== true || !/^[a-f0-9]{40}$/.test(health.release_sha || '') ||
       !/^[a-f0-9]{16,64}$/.test(health.build_id || '') || !Number.isInteger(health.min_protocol_version) ||
       !Number.isInteger(health.max_protocol_version) || snapshot?.connected !== true ||
@@ -168,12 +178,12 @@ async function checkUnauthorized(requestStatus, headers) {
     await requestStatus({}) === 401 &&
     await requestStatus({ 'tailscale-user-login': headers.allowed['tailscale-user-login'] }) === 401;
 }
-function createIO(config) {
+function createIO(config, forwardStderr = false) {
   const child = require('node:child_process');
   const https = require('node:https');
   const http = require('node:http');
   function command(program, args) {
-    return child.execFileSync(program, args, { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
+    return child.execFileSync(program, args, { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', forwardStderr ? 'inherit' : 'pipe'] });
   }
   function get(origin, route) {
     return new Promise((resolve, reject) => {
@@ -405,14 +415,31 @@ function loadPrivateInputs(configPath) {
   if (!profile || typeof profile !== 'object') throw new Error('private profile unavailable');
   return { config, profile };
 }
-class ProbeFailure extends Error { constructor(verdict) { super('probe failed'); this.verdict = verdict; } }
+class ProbeFailure extends Error { constructor(verdict, cause) { super('probe failed'); this.verdict = verdict; this.stderr = cause?.stderr; } }
 async function runProbe(argv, suppliedIO = null) {
   let phase = 'inputs';
   try {
-  if (!['before', 'after'].includes(argv[0]) || !path.isAbsolute(argv[1] || '') || (argv[0] === 'after' && (!path.isAbsolute(argv[2] || '') || !/^[a-f0-9]{40}$/.test(argv[3] || ''))))
+  if (!['before', 'after', 'continuity'].includes(argv[0]) || !path.isAbsolute(argv[1] || '') || (['after', 'continuity'].includes(argv[0]) && !path.isAbsolute(argv[2] || '')) || (argv[0] === 'after' && !/^[a-f0-9]{40}$/.test(argv[3] || '')))
     throw new Error('probe input unavailable');
-  const configPath = argv[1], { config, profile } = loadPrivateInputs(configPath), io = suppliedIO || createIO(config);
+  const configPath = argv[1], { config, profile } = loadPrivateInputs(configPath), io = suppliedIO || createIO(config, argv[0] === 'continuity');
   if (config.identity !== 'tailscale' || typeof profile.chatStream?.url !== 'string') throw new Error('probe input unavailable');
+  if (argv[0] === 'continuity') {
+    phase = 'baseline';
+    const info = fs.lstatSync(argv[2]);
+    if (info.isSymbolicLink() || !info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) || info.size > 16384) throw new Error('baseline unavailable');
+    const baseline = JSON.parse(fs.readFileSync(argv[2], 'utf8'));
+    if (baseline.ok !== true || baseline.live !== true || !/^[a-f0-9]{64}$/.test(baseline.web || '') ||
+        !/^[a-f0-9]{64}$/.test(baseline.daemon || '') || !/^[a-f0-9]{40}$/.test(baseline.runtime_sha || '')) throw new Error('baseline unavailable');
+    phase = 'priorServices';
+    let current;
+    try { current = await captureCurrent(io, profile.chatStream.url); }
+    catch (error) {
+      if (error instanceof ObservedContinuityFailure) return { ok: false, verdicts: { continuity: false, ...(error.check ? { [error.check]: false } : {}) } };
+      throw error;
+    }
+    const matches = compareBaseline(baseline, current) && current.runtime_sha === baseline.runtime_sha;
+    return { ok: matches, verdicts: { continuity: matches } };
+  }
   phase = 'priorServices';
   const current = await captureCurrent(io, profile.chatStream.url, true);
   phase = 'desktopPreimage';
@@ -458,7 +485,9 @@ async function runProbe(argv, suppliedIO = null) {
   const manifest = JSON.parse(fs.readFileSync(path.join(config.release_root, state.sha, 'asset-manifest.json'), 'utf8'));
   const entry = fs.readFileSync(path.join(release, 'renderer/dist/web/next/index.html'));
   const assets = await verifyAssets(async name => {
-    const response = await io.get(config.origin, name === 'next/index.html' ? '/next/' : '/' + name);
+    const routes = { 'next/index.html': '/next/', 'next/design-embed.html': '/next/embed/design',
+      'next/forge-embed.html': '/next/embed/forge' };
+    const response = await io.get(config.origin, routes[name] || '/' + name);
     return response.status === 200 ? response.body : null;
   }, manifest, entry, publicConfig);
   phase = 'privateData';
@@ -478,12 +507,12 @@ async function runProbe(argv, suppliedIO = null) {
   return { ...verdict, web: current.web, daemon: current.daemon, runtime_sha: current.runtime_sha, desktop_preimage,
     data_roots: { catalogRoot: catalog ? { content_sha256: catalog.sha256 } : {},
       designLibraryRoot: design ? { content_sha256: design } : {} } };
-  } catch (_) { throw new ProbeFailure(phase); }
+  } catch (error) { throw new ProbeFailure(phase, error); }
 }
 module.exports = { verifyAssets, compareBaseline, verifyBinding, expectedPublicConfig, assessPost, findDashboardSample, findDesignDigest, serviceProcesses, listenerPort, listenerHasPort, currentOrigin, captureCurrent, createIO, configFingerprint, publicationOwned, desktopPreimage, releaseTreeDigest, bridgeRange, loadPrivateInputs, runProbe, identityHeaders, checkUnauthorized };
 if (require.main === module) {
   runProbe(process.argv.slice(2)).then(result => {
     process.stdout.write(JSON.stringify(result) + '\n');
     if (!result.ok) process.exitCode = 1;
-  }).catch(error => { const key = error instanceof ProbeFailure ? error.verdict : 'probe'; process.stdout.write(JSON.stringify({ ok: false, verdicts: { [key]: false } }) + '\n'); process.exitCode = 1; });
+  }).catch(error => { if (process.argv[2] === 'continuity' && error.stderr) process.stderr.write(error.stderr); const key = error instanceof ProbeFailure ? error.verdict : 'probe'; process.stdout.write(JSON.stringify({ ok: false, verdicts: { [key]: false } }) + '\n'); process.exitCode = 1; });
 }
