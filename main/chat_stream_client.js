@@ -567,6 +567,10 @@ try {
     }
     if (isError && pending.retry?.(msg)) return true;
     this._pending.delete(msg.request_id);
+    if (type === 'request_stream_events.error') {
+      const chunks = this._streamEventChunks.get(msg.request_id);
+      if (chunks?.length) this._forwardFrame({ type: 'stream_events', stream_id: chunks[0].stream_id, events: chunks });
+    }
     if (type === 'request_stream_events.ok') {
       const chunks = this._streamEventChunks.get(msg.request_id);
       this._streamEventChunks.delete(msg.request_id);
