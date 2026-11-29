@@ -59,9 +59,12 @@ if name == 'launchctl':
   if s.get('drop_profile_on_print'):
    pathlib.Path(s['profile_target']).unlink(); s['drop_profile_on_print']=False; p.write_text(json.dumps(s))
   if s['job'] and 'exiting' in s:
+   # A read cut off by its deadline kills this process; replace the state atomically so it is never left partial.
+   def save():
+    t=p.with_name(p.name+'.exiting'); t.write_text(json.dumps(s)); os.replace(t,p)
    if s['exiting'] <= 0:
-    s['job']=False; del s['exiting']; p.write_text(json.dumps(s)); sys.exit(113)
-   s['exiting']-=1; p.write_text(json.dumps(s))
+    s['job']=False; del s['exiting']; save(); sys.exit(113)
+   s['exiting']-=1; save()
    if s.get('foreign_after_bootout'):
     print('path = '+s['plist']); print('/foreign/server/index.js'); print('pid = 999'); sys.exit(0)
   if not s['job']: sys.exit(113)
@@ -263,6 +266,66 @@ p.write_text(json.dumps(s))
                              'first rollback must wait for confirmed job absence: ' + first.stderr)
         finally:
             if service('print') == 0:
+                service('bootout')
+
+    @unittest.skipUnless(sys.platform == 'darwin' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted',
+                         'requires a disposable hosted macOS login domain')
+    def test_native_upgrade_waits_for_exiting_previous_job(self):
+        import uuid
+        config = json.loads(self.config.read_text())
+        # A pass-through shim records every service-manager call; status codes come from the real tool.
+        shim, calls = self.bin/'counted-launchctl', self.root/'launchctl-calls.jsonl'
+        shim.write_text('#!/usr/bin/env python3\nimport json, os, sys\n'
+                        'with open(os.environ["NATIVE_LAUNCHCTL_CALLS"], "a") as log: log.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                        'os.execv("/bin/launchctl", ["/bin/launchctl", *sys.argv[1:]])\n')
+        shim.chmod(0o755)
+        self.env['NATIVE_LAUNCHCTL_CALLS'] = str(calls)
+        config.update(label='example.rehearsal.' + uuid.uuid4().hex, launchctl=str(shim), lsof='/usr/sbin/lsof')
+        self.config.write_text(json.dumps(config))
+        target = f"gui/{os.getuid()}/{config['label']}"
+        def service(command):
+            return subprocess.run(['/bin/launchctl', command, target], capture_output=True)
+        def bootouts():
+            return [call for call in map(json.loads, calls.read_text().splitlines()) if call[:1] == ['bootout']] if calls.exists() else []
+        self.assertEqual(service('print').returncode, 113, 'unique fixture label must start absent')
+        # The build stand-in copies this file into each disposable release as its server.
+        (self.root/'fixture-validator.py').write_text(
+            'import json, os, signal, socket, sys, time\n'
+            'from pathlib import Path\n'
+            'if "--validate-desktop-config" in sys.argv:\n'
+            '    raise SystemExit(0)\n'
+            'config = json.loads(Path(os.environ["PENTACLE_DESKTOP_CONFIG"]).read_text())\n'
+            'def stop(*args):\n'
+            '    time.sleep(2)\n'
+            '    raise SystemExit(0)\n'
+            'signal.signal(signal.SIGTERM, stop)\n'
+            'with socket.socket() as listener:\n'
+            '    listener.bind((config["bind"], config["port"]))\n'
+            '    listener.listen()\n'
+            '    signal.pause()\n')
+        try:
+            installed = self.run_release('install')
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            first = str(self.root/'releases'/self.sha/'app/server/index.js')
+            self.assertIn(first, service('print').stdout.decode())
+            (self.repo/'package.json').write_text('{"version":"native-upgrade"}')
+            subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+            subprocess.run(['git', 'commit', '-qm', 'native upgrade fixture'], cwd=self.repo, check=True)
+            second = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+            prior = len(bootouts())
+            upgraded = self.run_release('install', second)
+            print('upgrade install exit', upgraded.returncode, upgraded.stderr.strip(), flush=True)
+            self.assertEqual(len(bootouts()) - prior, 1, 'upgrade must stop the previous job exactly once')
+            self.assertEqual(upgraded.returncode, 0, 'upgrade must wait for the previous job to finish exiting: ' + upgraded.stderr)
+            self.assertIn(str(self.root/'releases'/second/'app/server/index.js'), service('print').stdout.decode())
+            prior = len(bootouts())
+            rolled = self.run_release('rollback')
+            self.assertEqual(rolled.returncode, 0, rolled.stderr)
+            self.assertEqual(len(bootouts()) - prior, 1, 'rollback must not issue a second bootout')
+            self.assertIn(first, service('print').stdout.decode())
+            print('REHEARSAL_UPGRADE native upgrade=pass rollback=pass bootouts_per_stop=1', flush=True)
+        finally:
+            if service('print').returncode == 0:
                 service('bootout')
 
     @unittest.skipUnless(sys.platform == 'darwin' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted',
@@ -752,6 +815,25 @@ Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socke
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.read_state()['job']); self.assertTrue(self.read_state()['mapping'])
 
+    def upgrade_with_exiting_job(self, **flags):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        (self.repo/'package.json').write_text('{"version":"exiting-upgrade"}')
+        subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'exiting upgrade fixture'], cwd=self.repo, check=True)
+        second = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        state=self.read_state(); state.update(flags); self.state.write_text(json.dumps(state))
+        prior=len(state.get('mutations', []))
+        return second, prior
+
+    def test_upgrade_install_waits_for_exiting_job_without_second_bootout(self):
+        second, prior = self.upgrade_with_exiting_job(exiting_prints=3)
+        result=self.run_release('install', second)
+        bootouts=[m for m in self.read_state().get('mutations', [])[prior:] if m[:2] == ['launchctl', 'bootout']]
+        self.assertEqual(len(bootouts), 1, 'upgrade must not issue a second bootout')
+        self.assertEqual(result.returncode, 0, 'upgrade must wait for the previous job to finish exiting: ' + result.stderr)
+        self.assertEqual(self.read_state()['program'], str(self.root/'releases'/second/'app/server/index.js'))
+        self.assertEqual(json.loads((self.root/'.desktop-release-state.json').read_text())['phase'], 'active')
+
     def test_rollback_job_verify_deadline_fails_closed(self):
         result, bootouts, verify = self.rollback_with_exiting_job(exiting_prints=10**6)
         self.assertEqual(verify[-1], 1, 'persistent presence must fail the job_verify step')
@@ -767,15 +849,16 @@ Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socke
         self.assertEqual(len(bootouts), 1, 'rollback must not issue a second bootout')
         self.assertEqual(verify, [0, 1]); self.assertTrue((self.root/'.desktop-release-state.json').exists())
 
-    def controlled_rollback(self, scenario, upgrade=False, **flags):
-        # Runs rollback in-process on a fake monotonic clock; launchctl prints after the rollback bootout follow the scenario.
+    def controlled_rollback(self, scenario, upgrade=False, operation=None, **flags):
+        # Runs rollback (or the given operation) in-process on a fake monotonic clock; launchctl prints after its first bootout follow the scenario.
         if upgrade: self.upgrade_for_profile_check()
         else: self.assertEqual(self.run_release('install').returncode, 0)
         state=self.read_state(); state.update(flags); self.state.write_text(json.dumps(state))
+        operation = operation or ['rollback']
         harness = r"""
 import json, runpy, subprocess, sys, time
 from unittest import mock
-script, config, scenario, log_path = sys.argv[1:]
+script, config, scenario, log_path, *operation = sys.argv[1:]
 clock = [1024.0]; removed = [False]; log = {'timeouts': [], 'sleeps': []}
 real_run = subprocess.run
 def run(argv, *args, **kwargs):
@@ -785,6 +868,8 @@ def run(argv, *args, **kwargs):
         removed[0] = removed[0] or list(argv[1:2]) == ['bootout']
         return result
     log['timeouts'].append(timeout)
+    if scenario == 'stall_after_present' and len(log['timeouts']) > 1:
+        clock[0] += timeout; raise subprocess.TimeoutExpired(argv, timeout)
     if scenario == 'stall':
         if timeout is None:
             clock[0] += 3600; return subprocess.CompletedProcess(argv, 113, b'', b'')
@@ -798,7 +883,7 @@ def run(argv, *args, **kwargs):
     return real_run(argv, *args, **kwargs)
 def sleep(seconds):
     log['sleeps'].append(seconds); clock[0] += seconds
-sys.argv = [script, 'rollback', config]
+sys.argv = [script, operation[0], config, *operation[1:]]
 try:
     with mock.patch.object(subprocess, 'run', run), mock.patch.object(time, 'monotonic', lambda: clock[0]), mock.patch.object(time, 'sleep', sleep):
         runpy.run_path(script, run_name='__main__')
@@ -807,7 +892,7 @@ finally:
 """
         log_path=self.root/'controlled-log.json'
         prior=len(state.get('mutations', []))
-        result=subprocess.run([sys.executable, '-c', harness, str(SCRIPT), str(self.config), scenario, str(log_path)],
+        result=subprocess.run([sys.executable, '-c', harness, str(SCRIPT), str(self.config), scenario, str(log_path), *operation],
                               env=self.env, cwd=self.repo, capture_output=True, text=True)
         bootouts=[m for m in self.read_state().get('mutations', [])[prior:] if m[:2] == ['launchctl', 'bootout']]
         return result, bootouts, json.loads(log_path.read_text())
@@ -826,6 +911,16 @@ finally:
 
     def test_upgrade_rollback_stalled_read_fails_at_deadline(self):
         self.assert_stalled_read_fails(upgrade=True)
+
+    def test_rollback_read_cut_off_after_presence_reports_unverified_rollback(self):
+        # The owned job was seen still exiting; a later read that runs into the deadline means the job outlived it.
+        result, bootouts, log = self.controlled_rollback('stall_after_present', exiting_prints=10**6)
+        self.assertIn('job_verify failed: service rollback not verified', result.stderr,
+                      'a read cut off by the deadline after observed presence must report the unverified rollback')
+        self.assertNotEqual(result.returncode, 0); self.assertEqual(len(bootouts), 1)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertEqual([row['exit_status'] for row in rows if row.get('step') == 'job_verify'], [0, 124, 1])
+        self.assertTrue((self.root/'.desktop-release-state.json').exists())
 
     def test_rollback_provisional_113_confirmation_read_is_bounded(self):
         result, bootouts, log = self.controlled_rollback('stall', bootout_113_absent=True)
@@ -866,6 +961,20 @@ finally:
         self.assertTrue(log['sleeps'] and log['sleeps'][0] <= log['left'], 'sleep must be bounded by the remaining budget')
         self.assertEqual(log['timeouts'], [15.0], 'no read may start after the budget expires')
         self.assertNotEqual(result.returncode, 0); self.assertIn('job_verify failed: service rollback not verified', result.stderr)
+
+    def test_upgrade_install_job_deadline_fails_closed(self):
+        (self.repo/'package.json').write_text('{"version":"stuck-upgrade"}')
+        subprocess.run(['git', 'add', 'package.json'], cwd=self.repo, check=True)
+        subprocess.run(['git', 'commit', '-qm', 'stuck upgrade fixture'], cwd=self.repo, check=True)
+        second = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True).strip()
+        # The first release installs the earlier commit; every print after the upgrade stop advances the fake clock by one second.
+        result, bootouts, log = self.controlled_rollback('budget', operation=['install', str(self.repo), second], exiting_prints=10**6)
+        self.assertNotEqual(result.returncode, 0, 'persistent presence must fail the upgrade stop')
+        self.assertIn('service stop not verified: service rollback not verified', result.stderr)
+        self.assertEqual(len(bootouts), 1, 'upgrade must not issue a second bootout')
+        self.assertEqual(log['timeouts'][0], 15.0, 'the stop must wait on the rollback deadline')
+        self.assertEqual(self.read_state()['program'], str(self.root/'releases'/self.sha/'app/server/index.js'))
+        self.assertFalse((self.root/'releases'/second).exists())
 
     def assert_rollback_fault_logged(self, flag, step, status, marker):
         self.assertEqual(self.run_release('install').returncode, 0)

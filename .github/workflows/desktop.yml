@@ -133,7 +133,7 @@ jobs:
           python3 scripts/desktop-release-test.py ReleaseRehearsal.test_native_bootout_allows_owned_job_to_finish_exiting \
             ReleaseRehearsal.test_native_install_after_probe_and_one_command_rollback ReleaseRehearsal.test_rollback_waits_for_exiting_job_without_second_bootout \
             ReleaseRehearsal.test_upgrade_rollback_waits_for_exiting_job_without_second_bootout ReleaseRehearsal.test_rollback_job_verify_deadline_fails_closed \
-            ReleaseRehearsal.test_rollback_job_verify_foreign_descriptor_fails_closed
+            ReleaseRehearsal.test_rollback_job_verify_foreign_descriptor_fails_closed ReleaseRehearsal.test_native_upgrade_waits_for_exiting_previous_job
       - name: Live daemon identity binds the serving runtime
         if: ${{ !cancelled() }}
         run: node --test --test-name-pattern='post readback checks every surface' scripts/desktop-probe.test.cjs
