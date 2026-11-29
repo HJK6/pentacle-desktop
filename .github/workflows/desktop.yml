@@ -137,3 +137,28 @@ jobs:
       - name: Live daemon identity binds the serving runtime
         if: ${{ !cancelled() }}
         run: node --test --test-name-pattern='post readback checks every surface' scripts/desktop-probe.test.cjs
+  mutation-controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [job_verify_deadline, job_verify_foreign, job_verify_second_bootout, per_print_timeout, pre_acceptance_expiry, bounded_sleep, daemon_snapshot_binding, daemon_before_binding, upgrade_stop_wait, read_cutoff_naming]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Applied mutation must fail at its named assertion
+        run: python3 .github/controls/run_control.py mutate "${{ matrix.control }}"
+      - name: Same-runner receipt without the mutation
+        if: ${{ always() }}
+        run: |
+          git checkout -- scripts
+          python3 .github/controls/run_control.py receipt "${{ matrix.control }}"
