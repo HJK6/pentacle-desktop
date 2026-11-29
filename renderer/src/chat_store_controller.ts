@@ -269,9 +269,11 @@ export class ChatStoreController {
   // rows this tab held, until the history paging takes it.
   private historyReplaceFloors = new Map<string, number>();
   // Per stream, the newest durable seq held when this tab sent a latest read
-  // (null when it held none), kept until a latest page lands. A later read
-  // keeps it, since only live rows can have arrived since, and those do not
-  // count.
+  // (null when it held none), kept until a latest page lands. A later read,
+  // disconnect or reconnect keeps a seq, since only live rows can have arrived
+  // since, and those do not count. It refreshes a null: every row held since
+  // then arrived live on one connection, so what the tab holds now is what it
+  // held at this boundary.
   private historyReadHeads = new Map<string, number | null>();
   // Per stream, a seq no held daemon row is above: set by one scan when a
   // history page lands, raised by every row added after, and cleared by a
@@ -1654,7 +1656,7 @@ export class ChatStoreController {
     const ids = streamId ? [streamId]
       : [...new Set(this.state.events.filter((event) => Number.isInteger(event.daemon_seq)).map((event) => event.stream_id))];
     for (const id of ids) {
-      if (!id || this.historyReadHeads.has(id)) continue;
+      if (!id || (this.historyReadHeads.has(id) && this.historyReadHeads.get(id) !== null)) continue;
       this.historyReadHeads.set(id, heldSeqRange(this.state, id)?.max ?? null);
     }
   }
