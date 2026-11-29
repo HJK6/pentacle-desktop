@@ -865,6 +865,8 @@ def run(argv, *args, **kwargs):
         removed[0] = removed[0] or list(argv[1:2]) == ['bootout']
         return result
     log['timeouts'].append(timeout)
+    if scenario == 'stall_after_present' and len(log['timeouts']) > 1:
+        clock[0] += timeout; raise subprocess.TimeoutExpired(argv, timeout)
     if scenario == 'stall':
         if timeout is None:
             clock[0] += 3600; return subprocess.CompletedProcess(argv, 113, b'', b'')
@@ -906,6 +908,16 @@ finally:
 
     def test_upgrade_rollback_stalled_read_fails_at_deadline(self):
         self.assert_stalled_read_fails(upgrade=True)
+
+    def test_rollback_read_cut_off_after_presence_reports_unverified_rollback(self):
+        # The owned job was seen still exiting; a later read that runs into the deadline means the job outlived it.
+        result, bootouts, log = self.controlled_rollback('stall_after_present', exiting_prints=10**6)
+        self.assertIn('job_verify failed: service rollback not verified', result.stderr,
+                      'a read cut off by the deadline after observed presence must report the unverified rollback')
+        self.assertNotEqual(result.returncode, 0); self.assertEqual(len(bootouts), 1)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertEqual([row['exit_status'] for row in rows if row.get('step') == 'job_verify'], [0, 124, 1])
+        self.assertTrue((self.root/'.desktop-release-state.json').exists())
 
     def test_rollback_provisional_113_confirmation_read_is_bounded(self):
         result, bootouts, log = self.controlled_rollback('stall', bootout_113_absent=True)
