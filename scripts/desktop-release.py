@@ -15,6 +15,9 @@ from urllib.parse import urlsplit
 class ReleaseError(Exception):
     pass
 
+class JournalError(ReleaseError):
+    pass
+
 REQUIRED = ('release_root', 'plist', 'label', 'bind', 'port', 'https_port',
             'identity', 'allowed_login', 'origin', 'profile', 'credential',
             'launchctl', 'tailscale', 'lsof', 'npm', 'node')
@@ -170,15 +173,18 @@ def open_rollback_journal(config_path):
 
 def journal(step, exit_status, stderr='', **fields):
     if _rollback_journal_fd is None:
-        raise ReleaseError('rollback journal unavailable')
+        raise JournalError('rollback journal unavailable')
     row = {'step': step, 'exit_status': exit_status, 'stderr': stderr, **fields}
     data = memoryview((json.dumps(row, sort_keys=True) + '\n').encode())
-    while data:
-        written = os.write(_rollback_journal_fd, data)
-        if written <= 0:
-            raise ReleaseError('rollback journal unavailable')
-        data = data[written:]
-    os.fsync(_rollback_journal_fd)
+    try:
+        while data:
+            written = os.write(_rollback_journal_fd, data)
+            if written <= 0:
+                raise JournalError('rollback journal unavailable')
+            data = data[written:]
+        os.fsync(_rollback_journal_fd)
+    except OSError:
+        raise JournalError('rollback journal unavailable') from None
 
 def rollback_step(name, function):
     global _rollback_step_name
@@ -833,6 +839,8 @@ def continuity_after_cleanup(config_path, config, release_sha):
         if value.get('verdicts', {}).get('continuity') is False:
             return 'fail'
         return 'continuity_unproven'
+    except JournalError:
+        raise
     except (OSError, ValueError, ReleaseError):
         return 'continuity_unproven'
 

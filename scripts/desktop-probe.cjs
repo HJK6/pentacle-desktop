@@ -131,7 +131,13 @@ function currentOrigin(status, port) {
     return status.TCP[publicPort]?.HTTPS === true && url.pathname === '/' && !url.username && !url.password && !url.search && !url.hash ? url.origin : null;
   } catch (_) { return null; }
 }
-class ObservedContinuityFailure extends Error {}
+class ObservedContinuityFailure extends Error {
+  constructor(message, check) { super(message); this.check = check; }
+}
+function publicationsEmpty(status) {
+  return Boolean(status?.TCP && typeof status.TCP === 'object' && status.Web && typeof status.Web === 'object' &&
+    !Object.keys(status.TCP).length && !Object.keys(status.Web).length);
+}
 async function captureCurrent(io, daemonUrl, includeDesign = false) {
   const services = serviceProcesses(await io.processes());
   if (!services) throw new ObservedContinuityFailure('current service identity unavailable');
@@ -140,10 +146,13 @@ async function captureCurrent(io, daemonUrl, includeDesign = false) {
   if (!['ws:', 'wss:'].includes(parsed.protocol)) throw new Error('daemon identity unavailable');
   const daemonPort = Number(parsed.port || (parsed.protocol === 'wss:' ? 443 : 80));
   if (!webPort || !listenerHasPort(await io.listeners(services.daemon.pid), daemonPort)) throw new Error('current service listener unavailable');
-  const origin = currentOrigin(await io.publications(), webPort);
+  const publications = await io.publications();
+  if (publicationsEmpty(publications)) throw new ObservedContinuityFailure('current service publication absent', 'publication');
+  const origin = currentOrigin(publications, webPort);
   if (!origin) throw new Error('current service publication unavailable');
   const health = await io.health(origin);
   const snapshot = await io.snapshot(origin);
+  if (snapshot?.connected === false) throw new ObservedContinuityFailure('current daemon disconnected', 'daemonConnected');
   if (health?.ok !== true || !/^[a-f0-9]{40}$/.test(health.release_sha || '') ||
       !/^[a-f0-9]{16,64}$/.test(health.build_id || '') || !Number.isInteger(health.min_protocol_version) ||
       !Number.isInteger(health.max_protocol_version) || snapshot?.connected !== true ||
@@ -169,12 +178,12 @@ async function checkUnauthorized(requestStatus, headers) {
     await requestStatus({}) === 401 &&
     await requestStatus({ 'tailscale-user-login': headers.allowed['tailscale-user-login'] }) === 401;
 }
-function createIO(config) {
+function createIO(config, forwardStderr = false) {
   const child = require('node:child_process');
   const https = require('node:https');
   const http = require('node:http');
   function command(program, args) {
-    return child.execFileSync(program, args, { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
+    return child.execFileSync(program, args, { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', forwardStderr ? 'inherit' : 'pipe'] });
   }
   function get(origin, route) {
     return new Promise((resolve, reject) => {
@@ -412,7 +421,7 @@ async function runProbe(argv, suppliedIO = null) {
   try {
   if (!['before', 'after', 'continuity'].includes(argv[0]) || !path.isAbsolute(argv[1] || '') || (['after', 'continuity'].includes(argv[0]) && !path.isAbsolute(argv[2] || '')) || (argv[0] === 'after' && !/^[a-f0-9]{40}$/.test(argv[3] || '')))
     throw new Error('probe input unavailable');
-  const configPath = argv[1], { config, profile } = loadPrivateInputs(configPath), io = suppliedIO || createIO(config);
+  const configPath = argv[1], { config, profile } = loadPrivateInputs(configPath), io = suppliedIO || createIO(config, argv[0] === 'continuity');
   if (config.identity !== 'tailscale' || typeof profile.chatStream?.url !== 'string') throw new Error('probe input unavailable');
   if (argv[0] === 'continuity') {
     phase = 'baseline';
@@ -425,7 +434,7 @@ async function runProbe(argv, suppliedIO = null) {
     let current;
     try { current = await captureCurrent(io, profile.chatStream.url); }
     catch (error) {
-      if (error instanceof ObservedContinuityFailure) return { ok: false, verdicts: { continuity: false } };
+      if (error instanceof ObservedContinuityFailure) return { ok: false, verdicts: { continuity: false, ...(error.check ? { [error.check]: false } : {}) } };
       throw error;
     }
     const matches = compareBaseline(baseline, current) && current.runtime_sha === baseline.runtime_sha;

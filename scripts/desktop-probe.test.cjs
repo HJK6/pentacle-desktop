@@ -452,6 +452,47 @@ test('continuity command preserves nested stderr for the private transaction jou
     const command = path.join(root, 'ps');
     fs.writeFileSync(command, '#!/bin/sh\necho fixture-nested-stderr >&2\nexit 71\n', { mode: 0o700 });
     process.env.PATH = root;
-    assert.throws(() => createIO({}).processes(), error => String(error.stderr || '').includes('fixture-nested-stderr'));
+    assert.throws(() => createIO({}).processes(), error => String(error.stderr || '').includes('fixture-nested-stderr'), 'nested-failure-stderr');
   } finally { process.env.PATH = oldPath; fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('continuity forwards stderr from a successful nested command to its own stderr', () => {
+  const child = require('node:child_process'); const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-stderr-ok-'));
+  try {
+    fs.writeFileSync(path.join(root, 'ps'), '#!/bin/sh\necho fixture-success-stderr >&2\necho fixture-success-stdout\nexit 0\n', { mode: 0o700 });
+    const script = `const { createIO } = require(${JSON.stringify(path.join(__dirname, 'desktop-probe.cjs'))}); process.stdout.write(createIO({}, true).processes());`;
+    const result = child.spawnSync(process.execPath, ['-e', script], { env: { ...process.env, PATH: root }, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /fixture-success-stdout/, 'nested-success-stdout');
+    assert.match(result.stderr, /fixture-success-stderr/, 'nested-success-stderr');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('continuity separates observed loss of the existing services from observations that could not be obtained', async () => {
+  const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
+  const { runProbe, captureCurrent } = require('./desktop-probe.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-loss-'));
+  try {
+    const profilePath = path.join(root, 'profile.js'), configPath = path.join(root, 'config.json'), beforePath = path.join(root, 'before.json');
+    fs.writeFileSync(profilePath, 'module.exports = {"chatStream":{"url":"ws://127.0.0.1:23456"}};\n', { mode: 0o600 });
+    fs.writeFileSync(configPath, JSON.stringify({ identity: 'tailscale', profile: profilePath }), { mode: 0o600 });
+    const rows = '123 node /example/release/server --profile demo\n456 python /example/services/chat-stream-v2/main.py --db fixture\n';
+    const status = { TCP: { 443: { HTTPS: true } }, Web: { 'example.com:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:34567' } } } } };
+    const io = { processes: () => rows, listeners: pid => pid === '123' ? 'p123\nn127.0.0.1:34567\n' : 'p456\nn127.0.0.1:23456\n',
+      publications: () => status, health: async () => ({ ok: true, release_sha: 'a'.repeat(40), build_id: 'b'.repeat(16), min_protocol_version: 2, max_protocol_version: 2 }),
+      snapshot: async () => ({ connected: true, runtime_sha: 'c'.repeat(40) }) };
+    fs.writeFileSync(beforePath, JSON.stringify({ ok: true, ...(await captureCurrent(io, 'ws://127.0.0.1:23456')) }), { mode: 0o600 });
+    const run = changed => runProbe(['continuity', configPath, beforePath], { ...io, ...changed }).catch(error => ({ threw: error.verdict || String(error.message) }));
+    assert.deepEqual(await run({}), { ok: true, verdicts: { continuity: true } }, 'loss-control-pass');
+    assert.deepEqual(await run({ snapshot: async () => ({ connected: false, runtime_sha: 'c'.repeat(40) }) }),
+      { ok: false, verdicts: { continuity: false, daemonConnected: false } }, 'loss-disconnected');
+    assert.deepEqual(await run({ publications: () => ({ TCP: {}, Web: {} }) }),
+      { ok: false, verdicts: { continuity: false, publication: false } }, 'loss-empty-tables');
+    for (const [name, changed] of [['snapshot-throws', { snapshot: async () => { throw new Error('socket failed'); } }],
+      ['snapshot-without-state', { snapshot: async () => ({}) }], ['publications-throws', { publications: () => { throw new Error('unavailable'); } }],
+      ['publications-malformed', { publications: () => ({}) }]]) {
+      assert.deepEqual(await run(changed), { threw: 'priorServices' }, 'unobtainable-' + name);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

@@ -57,8 +57,13 @@ if name == 'launchctl':
   if s.get('drop_profile_on_print'):
    pathlib.Path(s['profile_target']).unlink(); s['drop_profile_on_print']=False; p.write_text(json.dumps(s))
   if not s['job']: sys.exit(113)
-  print('path = '+s['plist']); print(s['program']); print('pid = '+str(s.get('pid',123))); sys.exit(0)
+  print('path = '+s['plist']); print(s['program'])
+  if s.get('hide_pid'): print('fixture service verification failed',file=sys.stderr)
+  else: print('pid = '+str(s.get('pid',123)))
+  sys.exit(0)
  if a[0] == 'bootstrap':
+  if s.get('fail_job_restore'):
+   print('fixture job restoration failed',file=sys.stderr); sys.exit(77)
   if s.get('fail_bootstrap',0):
    s['fail_bootstrap']-=1; p.write_text(json.dumps(s)); sys.exit(9)
   import plistlib
@@ -67,6 +72,7 @@ if name == 'launchctl':
   if label == 'foreign.example': s['foreign']['job']=True
   elif label == 'example.desktop':
    s['job']=True; s['plist']=a[-1]; s['program']=contents['ProgramArguments'][1]
+   if s.get('fail_service_verify'): s['hide_pid']=True
    if s.get('real_listener'):
     import subprocess,time
     env=dict(os.environ,**contents.get('EnvironmentVariables',{}))
@@ -675,15 +681,19 @@ with mock.patch.object(pathlib.Path,'unlink',unlink): runpy.run_path(script,run_
 const {EventEmitter}=require('node:events');
 const child=require('node:child_process'); const original=child.execFileSync;
 child.execFileSync=(program,args,options)=>{
- if(program==='ps') return '123 node /example/release/server --profile demo\n'+(process.env.CONTROL_MISSING_DAEMON?'':'456 python /example/services/chat-stream-v2/main.py --db fixture\n');
+ if(program==='ps'){
+ if(process.env.CONTROL_NESTED_STDERR) return original(process.execPath,['-e',"console.error('fixture-nested-stderr');process.exit(71)"],options);
+ if(process.env.CONTROL_NESTED_SUCCESS_STDERR) original(process.execPath,['-e',"console.error('fixture-nested-success-stderr')"],options);
+ return '123 node /example/release/server --profile demo\n'+(process.env.CONTROL_MISSING_DAEMON?'':'456 python /example/services/chat-stream-v2/main.py --db fixture\n');
+}
  if(args.includes('-F')) return args.includes('123')?'p123\nn127.0.0.1:34567\n':'p456\nn127.0.0.1:23456\n';
- if(args[0]==='serve' && args[1]==='status') return JSON.stringify({TCP:{443:{HTTPS:true}},Web:{'example.com:443':{Handlers:{'/':{Proxy:'http://127.0.0.1:34567'}}}}});
+ if(args[0]==='serve' && args[1]==='status') return process.env.CONTROL_EMPTY_TABLES?JSON.stringify({TCP:{},Web:{}}):JSON.stringify({TCP:{443:{HTTPS:true}},Web:{'example.com:443':{Handlers:{'/':{Proxy:'http://127.0.0.1:34567'}}}}});
  return original(program,args,options);
 };
 const https=require('node:https');
 https.get=(target,options,callback)=>{const req=new EventEmitter();req.destroy=()=>{};process.nextTick(()=>{const res=new EventEmitter();res.statusCode=200;callback(res);process.nextTick(()=>{res.emit('data',Buffer.from(JSON.stringify({ok:true,release_sha:'a'.repeat(40),build_id:'b'.repeat(16),min_protocol_version:2,max_protocol_version:2})));res.emit('end');});});return req;};
 const Module=require('node:module');const load=Module._load;
-class Socket extends EventEmitter {static OPEN=1;constructor(){super();this.readyState=1;process.nextTick(()=>this.emit('open'));}send(){process.nextTick(()=>this.emit('message',Buffer.from(JSON.stringify({id:1,ok:true,result:{connected:true,runtime_sha:'c'.repeat(40)}}))));}close(){}terminate(){}}
+class Socket extends EventEmitter {static OPEN=1;constructor(){super();this.readyState=1;process.nextTick(()=>this.emit('open'));}send(){process.nextTick(()=>this.emit('message',Buffer.from(JSON.stringify({id:1,ok:true,result:{connected:!process.env.CONTROL_DISCONNECTED,runtime_sha:'c'.repeat(40)}}))));}close(){}terminate(){}}
 Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socket};return load.call(this,name,parent,isMain);};
 """)
         self.env['NODE_OPTIONS']='--require='+str(preload)
@@ -744,11 +754,91 @@ with mock.patch.object(os,'replace',replace): runpy.run_path(script,run_name='__
 
     def test_continuity_subprocess_stderr_is_journaled(self):
         self.prepare_real_continuity_checker();self.assertEqual(self.run_release('install').returncode,0)
-        env=dict(self.env,NODE_OPTIONS='--require='+str(self.root/'missing-preload.cjs'))
+        env=dict(self.env,CONTROL_NESTED_STDERR='1')
         result=subprocess.run([sys.executable,str(SCRIPT),'rollback',str(self.config)],env=env,cwd=self.repo,capture_output=True,text=True)
         self.assertEqual(result.returncode,2,result.stderr);self.assertIn('continuity_unproven',result.stderr)
         rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
-        self.assertTrue(any(row.get('step')=='continuity' and row.get('exit_status') != 0 and row.get('stderr') for row in rows))
+        self.assertTrue(any(row.get('step')=='continuity' and row.get('exit_status') != 0 and 'fixture-nested-stderr' in row.get('stderr','') for row in rows))
+
+    def test_continuity_successful_nested_command_stderr_is_journaled(self):
+        self.prepare_real_continuity_checker();self.assertEqual(self.run_release('install').returncode,0)
+        env=dict(self.env,CONTROL_NESTED_SUCCESS_STDERR='1')
+        result=subprocess.run([sys.executable,str(SCRIPT),'rollback',str(self.config)],env=env,cwd=self.repo,capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr);self.assertIn('rollback pass',result.stdout)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step')=='continuity' and row.get('exit_status') == 0 and 'fixture-nested-success-stderr' in row.get('stderr','') for row in rows))
+
+    def assert_observed_loss_fails(self, flag):
+        self.prepare_real_continuity_checker();self.assertEqual(self.run_release('install').returncode,0)
+        env=dict(self.env,**{flag:'1'})
+        result=subprocess.run([sys.executable,str(SCRIPT),'rollback',str(self.config)],env=env,cwd=self.repo,capture_output=True,text=True)
+        self.assertEqual(result.returncode,1,result.stderr);self.assertIn('continuity failed',result.stderr)
+        self.assertFalse((self.root/'desktop.plist').exists());self.assertFalse((self.root/'releases').exists())
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step')=='continuity' and row.get('verdict')=='fail' for row in rows))
+
+    def test_observed_disconnected_daemon_fails_after_owned_cleanup(self):
+        self.assert_observed_loss_fails('CONTROL_DISCONNECTED')
+
+    def test_observed_empty_publication_fails_after_owned_cleanup(self):
+        self.assert_observed_loss_fails('CONTROL_EMPTY_TABLES')
+
+    def test_journal_append_failure_during_continuity_fails_the_step(self):
+        self.assertEqual(self.run_release('install').returncode, 0)
+        harness = r"""
+import os, pathlib, runpy, subprocess, sys
+from unittest import mock
+script, config = sys.argv[1:]; target = pathlib.Path(config).parent/'.desktop-rollback-log.jsonl'
+original_run, original_write = subprocess.run, os.write
+state = {'checker_done': False, 'failed': False}
+def run(argv, *args, **kwargs):
+    result = original_run(argv, *args, **kwargs)
+    if len(argv) == 5 and argv[2] == 'continuity': state['checker_done'] = True
+    return result
+def write(fd, data):
+    if state['checker_done'] and not state['failed'] and target.exists() and os.fstat(fd).st_ino == target.stat().st_ino:
+        state['failed'] = True
+        raise OSError('fixture journal append failed')
+    return original_write(fd, data)
+sys.argv = [script, 'rollback', config]
+with mock.patch.object(subprocess, 'run', run), mock.patch.object(os, 'write', write): runpy.run_path(script, run_name='__main__')
+"""
+        result=subprocess.run([sys.executable,'-c',harness,str(SCRIPT),str(self.config)],env=self.env,cwd=self.repo,capture_output=True,text=True)
+        self.assertEqual(result.returncode,1,result.stderr);self.assertIn('continuity failed',result.stderr);self.assertNotIn('continuity_unproven',result.stderr)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step')=='continuity' and row.get('exit_status')==1 and 'journal' in row.get('stderr','') for row in rows))
+        self.assertFalse(any(row.get('step')=='continuity' and 'verdict' in row for row in rows))
+
+    def assert_upgrade_rollback_fault_logged(self, flag, step, status, marker):
+        self.upgrade_for_profile_check()
+        state=self.read_state(); state[flag]=True; self.state.write_text(json.dumps(state))
+        result=self.run_release('rollback')
+        self.assertNotEqual(result.returncode,0);self.assertIn(step,result.stderr)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step')==step and row.get('exit_status')==status and marker in row.get('stderr','') for row in rows))
+
+    def test_upgrade_job_restore_fault_is_named_and_logged(self):
+        self.assert_upgrade_rollback_fault_logged('fail_job_restore','job_restore',77,'fixture job restoration failed')
+
+    def test_upgrade_service_verify_fault_is_named_and_logged(self):
+        self.assert_upgrade_rollback_fault_logged('fail_service_verify','service_verify',1,'listener identity not verified')
+
+    def test_upgrade_state_restore_fault_is_named_and_logged(self):
+        self.upgrade_for_profile_check()
+        harness=r"""
+import os, pathlib, runpy, sys
+from unittest import mock
+script,config=sys.argv[1:];target=pathlib.Path(config).parent/'.desktop-release-state.json';original=os.replace
+def replace(src,dst,*args,**kwargs):
+    if pathlib.Path(dst)==target: raise PermissionError('fixture state restoration failed')
+    return original(src,dst,*args,**kwargs)
+sys.argv=[script,'rollback',config]
+with mock.patch.object(os,'replace',replace): runpy.run_path(script,run_name='__main__')
+"""
+        result=subprocess.run([sys.executable,'-c',harness,str(SCRIPT),str(self.config)],env=self.env,cwd=self.repo,capture_output=True,text=True)
+        self.assertNotEqual(result.returncode,0);self.assertIn('state_restore',result.stderr)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step')=='state_restore' and row.get('exit_status')==1 and 'fixture state restoration failed' in row.get('stderr','') for row in rows))
 
     def test_profile_credential_symlink_is_refused_before_activation(self):
         link = self.root/'credential-link'; link.symlink_to(self.root/'credential')
