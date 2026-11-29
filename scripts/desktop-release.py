@@ -585,7 +585,7 @@ def ensure_listener_owned(config, pid):
     if listeners and (not pid or set(listeners) != {str(pid)}):
         raise ReleaseError('listener ownership verification failed')
 
-def print_job_within(config, deadline):
+def print_job_within(config, deadline, timed_out='service status read timed out'):
     # Each read gets only the remaining budget, and a status observed after expiry is never accepted.
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -593,15 +593,16 @@ def print_job_within(config, deadline):
     try:
         result = run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"], timeout=remaining)
     except subprocess.TimeoutExpired:
-        raise ReleaseError('service status read timed out') from None
+        raise ReleaseError(timed_out) from None
     if time.monotonic() >= deadline:
         raise ReleaseError('service rollback not verified')
     return result
 
 def wait_job_absent(config, program, deadline):
     # A successful bootout can return while the owned job is still exiting; poll read-only, never boot out again.
+    timed_out = 'service status read timed out'
     while True:
-        result = print_job_within(config, deadline)
+        result = print_job_within(config, deadline, timed_out)
         if result.returncode == 113:
             return result
         if result.returncode:
@@ -609,6 +610,8 @@ def wait_job_absent(config, program, deadline):
         lines = [line.strip() for line in result.stdout.decode(errors='replace').splitlines()]
         if 'path = ' + str(config['plist']) not in lines or program not in lines:
             raise ReleaseError('service ownership verification failed')
+        # Once the owned job has been seen still present, a read the deadline cuts off means the job outlived it.
+        timed_out = 'service rollback not verified'
         time.sleep(max(0, min(0.2, deadline - time.monotonic())))
 
 def wait_listener_absent(config):
