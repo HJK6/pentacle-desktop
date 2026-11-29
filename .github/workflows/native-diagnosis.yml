@@ -1,0 +1,24 @@
+name: Native release diagnosis
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  native-readback:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Confirm owned service reaches absence on first rollback
+        run: python3 scripts/desktop-release-test.py ReleaseRehearsal.test_native_bootout_allows_owned_job_to_finish_exiting
+      - name: Confirm live daemon identity after pin drift
+        if: ${{ !cancelled() }}
+        run: node --test --test-name-pattern='post readback checks every surface' scripts/desktop-probe.test.cjs

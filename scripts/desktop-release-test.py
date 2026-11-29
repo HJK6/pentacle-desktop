@@ -201,6 +201,61 @@ p.write_text(json.dumps(s))
         self.state.write_text(json.dumps(state))
         self.assertEqual(observed, {'job': False, 'mapping': False, 'listener': True})
 
+    @unittest.skipUnless(sys.platform == 'darwin' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted',
+                         'requires a disposable hosted macOS login domain')
+    def test_native_bootout_allows_owned_job_to_finish_exiting(self):
+        import uuid
+        config = json.loads(self.config.read_text())
+        config.update(label='example.rehearsal.' + uuid.uuid4().hex, launchctl='/bin/launchctl',
+                      lsof='/usr/sbin/lsof')
+        self.config.write_text(json.dumps(config))
+        target = f"gui/{os.getuid()}/{config['label']}"
+        def service(command):
+            return subprocess.run([config['launchctl'], command, target], capture_output=True).returncode
+        self.assertEqual(service('print'), 113, 'unique fixture label must start absent')
+        # The build stand-in copies this file into the disposable release as its server.
+        (self.root/'fixture-validator.py').write_text(
+            'import json, os, signal, socket, time\n'
+            'from pathlib import Path\n'
+            'config = json.loads(Path(os.environ["PENTACLE_DESKTOP_CONFIG"]).read_text())\n'
+            'def stop(*args):\n'
+            '    time.sleep(2)\n'
+            '    raise SystemExit(0)\n'
+            'signal.signal(signal.SIGTERM, stop)\n'
+            'with socket.socket() as listener:\n'
+            '    listener.bind((config["bind"], config["port"]))\n'
+            '    listener.listen()\n'
+            '    signal.pause()\n')
+        try:
+            installed = self.run_release('install')
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertEqual(service('print'), 0)
+            first = self.run_release('rollback')
+            journal = self.root/'.desktop-rollback-log.jsonl'
+            rows = [json.loads(row) for row in journal.read_text().splitlines()]
+            # Command status precedes the wrapper status for each rollback step.
+            for step in ('job_remove', 'job_verify'):
+                observed = [row['exit_status'] for row in rows if row['step'] == step]
+                self.assertTrue(observed, step)
+                print(step, 'command and step exit statuses', observed, flush=True)
+            deadline = time.monotonic() + 15
+            while (settled := service('print')) == 0 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(settled, 113, 'real job must reach verified absence')
+            print('settled print status', settled, flush=True)
+            if first.returncode:
+                self.assertIn('job_verify failed: service rollback not verified', first.stderr)
+                self.assertFalse(self.read_state()['mapping'])
+                resumed = self.run_release('rollback')
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                self.assertFalse((self.root/'.desktop-release-state.json').exists())
+                print('fresh rollback after settled absence passed', flush=True)
+            self.assertEqual(first.returncode, 0,
+                             'first rollback must wait for confirmed job absence: ' + first.stderr)
+        finally:
+            if service('print') == 0:
+                service('bootout')
+
     def test_install_and_put_back(self):
         result = self.run_release('install')
         self.assertEqual(result.returncode, 0, result.stderr)
