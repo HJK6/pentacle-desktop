@@ -1,6 +1,7 @@
 // After a reconnect, every tab reads each chat's newest 64 rows again. A page
-// that starts above every row the tab held replaces them instead of merging
-// above a gap, and older pages then start again from that page. The real host
+// that starts above every row the tab held when it sent the read replaces them
+// instead of merging above a gap, and older pages then start again from that
+// page. Live rows that arrive meanwhile are kept but do not count. The real host
 // client runs against a scripted daemon socket that, like today's daemon,
 // knows no resume cursor, and each tab is a real store with its history reads.
 
@@ -252,4 +253,85 @@ test('(h) a chunked reply from a daemon without a resume cursor replaces the sam
   assert.deepEqual(tab.seqs(w.ids[0]), seqs(237, 300));
   void tab.history.loadOlder(w.ids[0], () => true);
   assert.equal(w.last(w.ids[0]).before_daemon_seq, 237);
+});
+
+test('(i) live rows committed during the read and inside the page do not hide the gap', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  const request = w.last(w.ids[0]);
+  for (let seq = 301; seq <= 305; seq++) w.live(ev(seq, w.ids[0]));
+  w.reply(request, range(242, 305, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(242, 305));
+  void tab.history.loadOlder(w.ids[0], () => true);
+  assert.equal(w.last(w.ids[0]).before_daemon_seq, 242);
+});
+
+test('(i2) a tab that opens the chat while the read is in flight compares with what it held at the reconnect', async () => {
+  const w = world();
+  const two = w.tab([]);
+  const one = w.tab();
+  w.reply(w.last(w.ids[0]), range(1, 100, w.ids[0]));
+  await flush();
+  assert.deepEqual(two.seqs(w.ids[0]), seqs(1, 100), 'the other tab holds the chat without showing it');
+  w.reconnect();
+  for (let seq = 301; seq <= 305; seq++) w.live(ev(seq, w.ids[0]));
+  two.history.focus([w.ids[0]]);
+  const [first, second] = w.requests(w.ids[0]);
+  assert.ok(first && second, 'both tabs read the chat');
+  w.reply(first, range(242, 305, w.ids[0]));
+  await flush();
+  w.reply(second, range(242, 305, w.ids[0]));
+  await flush();
+  for (const tab of [one, two]) assert.deepEqual(tab.seqs(w.ids[0]), seqs(242, 305));
+  void two.history.loadOlder(w.ids[0], () => true);
+  assert.equal(w.last(w.ids[0]).before_daemon_seq, 242);
+});
+
+test('(i3) a second reconnect during the read still compares with the rows held before the live ones', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  for (let seq = 301; seq <= 305; seq++) w.live(ev(seq, w.ids[0]));
+  w.reconnect();
+  w.live(ev(306, w.ids[0]));
+  w.reply(w.last(w.ids[0]), range(243, 306, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(243, 306));
+});
+
+test('(i4) a reconnect read that fails leaves the retry comparing with the rows held before it', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  w.reconnect();
+  const request = w.last(w.ids[0]);
+  w.socket().emit('message', JSON.stringify({ type: 'request_stream_events.error', request_id: request.request_id, error: 'server_overloaded' }));
+  await flush();
+  for (let seq = 301; seq <= 323; seq++) w.live(ev(seq, w.ids[0]));
+  tab.history.retry(w.ids[0]);
+  const retry = w.last(w.ids[0]);
+  assert.notEqual(retry.request_id, request.request_id);
+  w.reply(retry, range(260, 323, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(260, 323));
+});
+
+test('(j) a one-row probe for unresolved sends merges, and does not spend the reconnect comparison', async () => {
+  const w = world();
+  const tab = await loaded(w);
+  void client.requestStreamEvents({ streamId: w.ids[0], limit: 1 });
+  w.reply(w.last(w.ids[0]), [ev(101, w.ids[0])]);
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(1, 101), 'a probe that finds the next row keeps the transcript');
+  w.reconnect();
+  const read = w.last(w.ids[0]);
+  void client.requestStreamEvents({ streamId: w.ids[0], limit: 1 });
+  const probe = w.last(w.ids[0]);
+  assert.equal(probe.limit, 1);
+  w.reply(probe, [ev(305, w.ids[0])]);
+  await flush();
+  w.reply(read, range(242, 305, w.ids[0]));
+  await flush();
+  assert.deepEqual(tab.seqs(w.ids[0]), seqs(242, 305));
 });
