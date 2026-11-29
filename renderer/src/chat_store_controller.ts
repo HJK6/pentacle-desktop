@@ -273,6 +273,12 @@ export class ChatStoreController {
   // keeps it, since only live rows can have arrived since, and those do not
   // count.
   private historyReadHeads = new Map<string, number | null>();
+  // Per stream, a seq no held daemon row is above: set by one scan when a
+  // history page lands, raised by every row added after, and cleared by a
+  // snapshot. A live row at or above it cannot be below the lowest held row,
+  // so the live-row guard needs no scan for it.
+  private heldSeqCeilings = new Map<string, number>();
+  private liveGuardScans = 0;
   private voiceMetas = new Map<string, VoiceMeta>();
   private sendSessionGenerations = new Map<string, string>();
   private sendBridge: ChatSendBridge | null = null;
@@ -1671,6 +1677,8 @@ export class ChatStoreController {
     const type = frame.type;
 
     if (type === 'snapshot') {
+      // A snapshot can bring rows of its own, so the next live row scans again.
+      this.heldSeqCeilings.clear();
       if (Object.prototype.hasOwnProperty.call(frame, 'limits')) {
         const limits = validatedLimits(frame.limits);
         if (limits) {
@@ -1748,8 +1756,14 @@ export class ChatStoreController {
       // A re-sent or late row older than every daemon row held would sit alone
       // under a gap; "Show earlier" reaches it instead.
       if (Number.isInteger(event.daemon_seq) && event.stream_id) {
-        const range = heldSeqRange(this.state, event.stream_id);
-        if (range && (event.daemon_seq as number) < range.min) return this.state;
+        const seq = event.daemon_seq as number;
+        const ceiling = this.heldSeqCeilings.get(event.stream_id);
+        if (ceiling === undefined || seq < ceiling) {
+          this.liveGuardScans += 1;
+          const range = heldSeqRange(this.state, event.stream_id);
+          if (range && seq < range.min) return this.state;
+          this.heldSeqCeilings.set(event.stream_id, Math.max(range?.max ?? seq, seq));
+        } else this.heldSeqCeilings.set(event.stream_id, seq);
       }
       // Phase 6b: snapshot the per-stream persisted count ONLY when the harness
       // diagnostics hook is installed. In production (hook null) we skip this
@@ -1830,6 +1844,14 @@ export class ChatStoreController {
       this.setState(applyFetchedStreamEvents(next, remaining, {
         requestedStreamId: typeof frame.stream_id === 'string' ? frame.stream_id : undefined,
       }));
+      for (const id of new Set((frame.events as PentacleEvent[]).map(event => event.stream_id).filter(Boolean))) {
+        const ceiling = this.heldSeqCeilings.get(id);
+        const added = (frame.events as PentacleEvent[]).filter(event => event.stream_id === id).map(event => event.daemon_seq)
+          .filter(Number.isInteger) as number[];
+        this.heldSeqCeilings.set(id, ceiling === undefined
+          ? heldSeqRange(this.state, id)?.max ?? -Infinity
+          : Math.max(ceiling, ...added));
+      }
       return this.state;
     }
 
