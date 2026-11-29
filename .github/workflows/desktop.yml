@@ -114,3 +114,28 @@ jobs:
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" DESKTOP_FIXTURE_ROOT="$isolated" \
             XDG_CONFIG_HOME="$isolated/home/.config" PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/desktop-browsers" \
             node test/e2e/desktop-gate.cjs "$GITHUB_WORKSPACE/daemon"
+  mutation-controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [desktop_readback, state_remove, plist_restore, real_checker, checker_stderr, absent_113_success, journal_continuity, stderr_success_unit, stderr_failure_unit, stderr_success_e2e, loss_disconnected_unit, loss_empty_tables_unit, loss_disconnected_e2e, loss_empty_tables_e2e, job_restore, service_verify, state_restore]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Applied mutation must fail at its named assertion
+        run: python3 .github/controls/run_control.py mutate "${{ matrix.control }}"
+      - name: Same-runner receipt without the mutation
+        if: ${{ always() }}
+        run: |
+          git checkout -- scripts
+          python3 .github/controls/run_control.py receipt "${{ matrix.control }}"
