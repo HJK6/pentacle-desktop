@@ -412,8 +412,8 @@ p.write_text(json.dumps(s))
         self.assertEqual(release.stat().st_mode & 0o222, 0)
         with socket.create_connection(('127.0.0.1', self.port), timeout=2): pass
         rollback = self.run_release('rollback')
-        self.assertEqual(rollback.returncode, 2, rollback.stderr)
-        self.assertIn('continuity_unproven', rollback.stderr)
+        self.assertEqual(rollback.returncode, 1, rollback.stderr)
+        self.assertIn('continuity failed', rollback.stderr)
         with socket.socket() as probe:
             self.assertNotEqual(probe.connect_ex(('127.0.0.1', self.port)), 0)
         self.assertFalse(self.read_state()['job']); self.assertFalse(self.read_state()['mapping'])
