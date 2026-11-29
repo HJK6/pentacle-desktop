@@ -1051,13 +1051,17 @@ try {
     try {
       const reply = await this.sendCommand(payload, 'request_stream_events');
       const events = Array.isArray(reply?.events) ? reply.events : [];
+      // The lifecycle the daemon read this history from; older daemons omit it.
+      const generationField = typeof reply?.session_generation === 'string' && reply.session_generation
+        ? { session_generation: reply.session_generation } : {};
       const merged = this._mergeStreamEvents(events);
       if (events.length > 0) {
         this._forwardFrame({ type: 'stream_events', stream_id, events,
-          ...(Number.isFinite(beforeDaemonSeq) ? { before_daemon_seq: Number(beforeDaemonSeq) } : { limit: effectiveLimit }) });
+          ...(Number.isFinite(beforeDaemonSeq) ? { before_daemon_seq: Number(beforeDaemonSeq) } : { limit: effectiveLimit }),
+          ...generationField });
       }
       const exhausted = events.length < effectiveLimit;
-      return { ok: true, stream_id, count: merged, received: events.length, complete: reply?.complete === true && Array.isArray(reply.events), exhausted, nextBeforeDaemonSeq: events.length ? Math.min(...events.map((event) => Number(event?.daemon_seq)).filter(Number.isFinite)) : null };
+      return { ok: true, stream_id, count: merged, received: events.length, complete: reply?.complete === true && Array.isArray(reply.events), exhausted, nextBeforeDaemonSeq: events.length ? Math.min(...events.map((event) => Number(event?.daemon_seq)).filter(Number.isFinite)) : null, ...generationField };
     } catch (err) {
       return { ok: false, error: err?.error || err?.message || String(err) };
     }

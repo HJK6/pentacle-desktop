@@ -41,6 +41,8 @@ jobs:
         run: |
           test "$(git -C daemon-oracle rev-parse HEAD)" = "${{ steps.unit_pin.outputs.commit }}"
           printf '/daemon-oracle/\n' >> .git/info/exclude
+      - name: Install daemon oracle dependencies
+        run: python3 -m pip install -r daemon-oracle/services/chat-stream-v2/requirements.txt
       - name: Verify vendored chat-core pin
         run: node -e 'const c=require("node:child_process"),p=require("./config/pentacle-chat-core-pin.json"); const t=c.execFileSync("git",["rev-parse","HEAD:pentacle-chat-core"],{encoding:"utf8"}).trim(); if(p.schema!==2 || p.representation!=="vendored_tree" || p.path!=="pentacle-chat-core" || !/^[a-f0-9]{40}$/.test(p.tree) || t!==p.tree) process.exit(1);'
       - name: Public residue guard
