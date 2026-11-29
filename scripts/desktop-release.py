@@ -549,11 +549,7 @@ def rollback_first(config_path, config):
                 if after.returncode != 113:
                     raise ReleaseError('service still present')
         rollback_step('job_remove', remove_job)
-        def verify_job():
-            result = run_capture([config['launchctl'], 'print', f'gui/{os.getuid()}/{config["label"]}'])
-            if result.returncode != 113:
-                raise ReleaseError('service rollback not verified')
-        rollback_step('job_verify', verify_job)
+        rollback_step('job_verify', lambda: wait_job_absent(config, str(root/state['sha']/'app/server/index.js')))
     rollback_step('listener_verify', lambda: wait_listener_absent(config))
     rollback_step('plist_remove', lambda: plist.unlink() if plist.exists() else None)
     def remove_release():
@@ -585,6 +581,22 @@ def ensure_listener_owned(config, pid):
     listeners = listener_pids(config)
     if listeners and (not pid or set(listeners) != {str(pid)}):
         raise ReleaseError('listener ownership verification failed')
+
+def wait_job_absent(config, program):
+    # A successful bootout can return while the owned job is still exiting; poll read-only, never boot out again.
+    deadline = time.monotonic() + 15
+    while True:
+        result = run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"])
+        if result.returncode == 113:
+            return result
+        if result.returncode:
+            raise ReleaseError('service state unavailable')
+        lines = [line.strip() for line in result.stdout.decode(errors='replace').splitlines()]
+        if 'path = ' + str(config['plist']) not in lines or program not in lines:
+            raise ReleaseError('service ownership verification failed')
+        if time.monotonic() >= deadline:
+            raise ReleaseError('service rollback not verified')
+        time.sleep(0.2)
 
 def wait_listener_absent(config):
     deadline = time.monotonic() + 15
@@ -771,9 +783,7 @@ def rollback_upgrade(config_path, config):
                     if after.returncode != 113:
                         raise ReleaseError('service still present')
             rollback_step('job_remove', remove_job)
-            job = rollback_step('job_verify', lambda: run_capture([config['launchctl'], 'print', f"gui/{os.getuid()}/{config['label']}"]))
-            if job.returncode != 113:
-                rollback_step('job_verify', lambda: (_ for _ in ()).throw(ReleaseError('service rollback not verified')))
+            job = rollback_step('job_verify', lambda: wait_job_absent(config, new_program))
             rollback_step('listener_verify', lambda: wait_listener_absent(config))
     if job.returncode not in (0, 113):
         rollback_step('job_status', lambda: (_ for _ in ()).throw(ReleaseError('service state unavailable')))

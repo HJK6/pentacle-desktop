@@ -501,7 +501,8 @@ async function runProbe(argv, suppliedIO = null) {
   const binding = verifyBinding(await io.job(), config.plist, path.join(release, 'server/index.js'), await io.targetListeners());
   const authorized = health?.ok === true;
   const verdict = assessPost({ baseline, current, release: state.sha, health, range,
-    runtimeMatches: snapshot?.runtime_sha === pin.commit && current.runtime_sha === pin.commit,
+    // The live daemon may run past the CI pin; bind the desktop snapshot to the unchanged serving runtime.
+    runtimeMatches: current.runtime_sha === baseline.runtime_sha && snapshot?.runtime_sha === baseline.runtime_sha,
     snapshotConnected: snapshot?.connected === true && Array.isArray(snapshot.sessions), binding,
     authorized, unauthorizedRejected, wrongOriginRejected, assets, data });
   return { ...verdict, web: current.web, daemon: current.daemon, runtime_sha: current.runtime_sha, desktop_preimage,
