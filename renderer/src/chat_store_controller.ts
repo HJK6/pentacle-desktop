@@ -227,6 +227,10 @@ function sameSummary(a: SummaryFields, b: SummaryFields): boolean {
   return a.last_text === b.last_text && a.last_kind === b.last_kind && a.last_event_at === b.last_event_at;
 }
 
+// A latest page this short is a probe, such as the one-row read for unresolved
+// sends, and says nothing about a gap below it.
+const HISTORY_WINDOW_EVENTS = 64;
+
 function heldSeqRange(state: PentacleStreamState, streamId: string, atMost = Infinity): { min: number; max: number } | null {
   const events = state.eventBucketsByStream?.[streamId]?.events ?? state.events;
   let min = Infinity;
@@ -264,6 +268,11 @@ export class ChatStoreController {
   // Per stream, the oldest seq of the last latest-window page that replaced the
   // rows this tab held, until the history paging takes it.
   private historyReplaceFloors = new Map<string, number>();
+  // Per stream, the newest durable seq held when this tab sent a latest read
+  // (null when it held none), kept until a latest page lands. A later read
+  // keeps it, since only live rows can have arrived since, and those do not
+  // count.
+  private historyReadHeads = new Map<string, number | null>();
   private voiceMetas = new Map<string, VoiceMeta>();
   private sendSessionGenerations = new Map<string, string>();
   private sendBridge: ChatSendBridge | null = null;
@@ -1634,6 +1643,16 @@ export class ChatStoreController {
     });
   }
 
+  /** Record what this tab holds as it sends a latest read of one stream, or of every held stream. */
+  noteHistoryRead(streamId?: string): void {
+    const ids = streamId ? [streamId]
+      : [...new Set(this.state.events.filter((event) => Number.isInteger(event.daemon_seq)).map((event) => event.stream_id))];
+    for (const id of ids) {
+      if (!id || this.historyReadHeads.has(id)) continue;
+      this.historyReadHeads.set(id, heldSeqRange(this.state, id)?.max ?? null);
+    }
+  }
+
   /** The floor of a replace since the last call for this stream, if any. */
   takeHistoryReplace(streamId: string): number | undefined {
     const floor = this.historyReplaceFloors.get(streamId);
@@ -1777,15 +1796,20 @@ export class ChatStoreController {
         // in a tab whose rows start higher it would sit under a gap.
         const range = heldSeqRange(this.state, streamId);
         if (!range || range.min > (frame.before_daemon_seq as number)) return this.state;
-      } else if (streamId && seqs.length) {
-        // A latest-window page that starts above every row held up to its own
-        // newest leaves a gap below it, so it replaces them. Daemon seqs are
-        // not dense per stream, so an adjacent page counts as a gap too. Rows
-        // newer than the page arrived live after it was read and stay.
+      } else if (streamId && seqs.length && !(Number.isFinite(frame.limit) && (frame.limit as number) < HISTORY_WINDOW_EVENTS)) {
+        // A latest-window page that starts above the newest row held when the
+        // read was sent leaves a gap below it, so it replaces the held rows.
+        // Daemon seqs are not dense per stream, so an adjacent page counts as a
+        // gap too. Live rows that arrived meanwhile do not count; those newer
+        // than the page stay. A tab that sent no read compares with the rows it
+        // holds up to the page's newest.
         const oldest = Math.min(...seqs);
         const newest = Math.max(...seqs);
-        const held = heldSeqRange(this.state, streamId, newest);
-        if (held && oldest > held.max) {
+        const head = this.historyReadHeads.has(streamId)
+          ? this.historyReadHeads.get(streamId) ?? null
+          : heldSeqRange(this.state, streamId, newest)?.max ?? null;
+        this.historyReadHeads.delete(streamId);
+        if (head !== null && oldest > head) {
           next = dropDaemonRows(this.state, streamId, newest);
           this.historyReplaceFloors.set(streamId, oldest);
         }
