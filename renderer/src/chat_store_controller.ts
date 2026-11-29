@@ -1785,7 +1785,7 @@ export class ChatStoreController {
         const oldest = Math.min(...seqs);
         const newest = Math.max(...seqs);
         const held = heldSeqRange(this.state, streamId, newest);
-        if (held && oldest > held.max) {
+        if (held && oldest > held.min) {
           next = dropDaemonRows(this.state, streamId, newest);
           this.historyReplaceFloors.set(streamId, oldest);
         }
