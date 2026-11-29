@@ -1758,7 +1758,7 @@ export class ChatStoreController {
       if (Number.isInteger(event.daemon_seq) && event.stream_id) {
         const seq = event.daemon_seq as number;
         const ceiling = this.heldSeqCeilings.get(event.stream_id);
-        if (ceiling === undefined || seq < ceiling) {
+        if (ceiling === undefined || seq < ceiling || seq >= ceiling) {
           this.liveGuardScans += 1;
           const range = heldSeqRange(this.state, event.stream_id);
           if (range && seq < range.min) return this.state;
