@@ -59,9 +59,12 @@ if name == 'launchctl':
   if s.get('drop_profile_on_print'):
    pathlib.Path(s['profile_target']).unlink(); s['drop_profile_on_print']=False; p.write_text(json.dumps(s))
   if s['job'] and 'exiting' in s:
+   # A read cut off by its deadline kills this process; replace the state atomically so it is never left partial.
+   def save():
+    t=p.with_name(p.name+'.exiting'); t.write_text(json.dumps(s)); os.replace(t,p)
    if s['exiting'] <= 0:
-    s['job']=False; del s['exiting']; p.write_text(json.dumps(s)); sys.exit(113)
-   s['exiting']-=1; p.write_text(json.dumps(s))
+    s['job']=False; del s['exiting']; save(); sys.exit(113)
+   s['exiting']-=1; save()
    if s.get('foreign_after_bootout'):
     print('path = '+s['plist']); print('/foreign/server/index.js'); print('pid = 999'); sys.exit(0)
   if not s['job']: sys.exit(113)
