@@ -133,7 +133,7 @@ async function requestOlderHistory(streamState, streamId, cc, logger = console, 
   try {
     while (!paging.exhausted) {
       const reply = await cc.requestStreamEvents({
-        streamId: id, beforeDaemonSeq: paging.cursor, limit: HISTORY_PAGE_EVENTS, ...generationOf(options),
+        streamId: id, beforeDaemonSeq: paging.cursor, limit: HISTORY_PAGE_EVENTS, ...generationOf(options), ...cursorArgs(options.cursorFor?.(id)),
       });
       if (!current()) return;
       if (!reply || reply.ok === false) {
