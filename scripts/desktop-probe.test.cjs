@@ -361,7 +361,7 @@ test('post readback checks every surface without exposing paths or data', async 
     const wrongOrigin = await runProbe(['after', configPath, baselinePath, sha], { ...io, snapshot: async (origin, wrong) => wrong ? false : io.snapshot(origin, wrong) });
     assert.equal(wrongOrigin.ok, false); assert.equal(wrongOrigin.verdicts.wrongOriginRejected, false);
     const mismatchedRuntime = await runProbe(['after', configPath, baselinePath, sha], { ...io, snapshot: async (origin, wrong) => wrong ? true : origin === config.origin ? { connected: true, runtime_sha: 'e'.repeat(40), sessions: [] } : io.snapshot(origin) });
-    assert.equal(mismatchedRuntime.ok, false); assert.equal(mismatchedRuntime.verdicts.daemonIdentity, false);
+    assert.equal(mismatchedRuntime.verdicts.daemonIdentity, false, 'unrelated desktop snapshot must fail daemonIdentity'); assert.equal(mismatchedRuntime.ok, false);
     const wrongAsset = await runProbe(['after', configPath, baselinePath, sha], { ...io, get: async (origin, route) => route === '/next/' ? { status: 200, body: Buffer.from('wrong') } : io.get(origin, route) });
     assert.equal(wrongAsset.ok, false); assert.equal(wrongAsset.verdicts.assets, false);
     const wrongData = await runProbe(['after', configPath, baselinePath, sha], { ...io, get: async (origin, route) => route.startsWith('/dashboards/private/') ? { status: 200, body: Buffer.from('wrong') } : io.get(origin, route) });

@@ -754,6 +754,7 @@ Module._load=function(name,parent,isMain){if(name==='ws')return {WebSocket:Socke
 
     def test_rollback_job_verify_deadline_fails_closed(self):
         result, bootouts, verify = self.rollback_with_exiting_job(exiting_prints=10**6)
+        self.assertEqual(verify[-1], 1, 'persistent presence must fail the job_verify step')
         self.assertNotEqual(result.returncode, 0, 'persistent presence must fail job_verify')
         self.assertIn('job_verify failed: service rollback not verified', result.stderr)
         self.assertEqual(len(bootouts), 1, 'rollback must not issue a second bootout')
