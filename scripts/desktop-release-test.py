@@ -724,6 +724,23 @@ with mock.patch.object(os,'replace',replace): runpy.run_path(script,run_name='__
         rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
         self.assertTrue(any(row.get('step')=='plist_restore' and 'fixture upgrade restoration failed' in row.get('stderr','') for row in rows))
 
+    def test_upgrade_plist_restore_noop_is_named_and_logged(self):
+        self.upgrade_for_profile_check()
+        harness = r"""
+import json, os, pathlib, runpy, sys
+from unittest import mock
+script,config=sys.argv[1:];target=pathlib.Path(json.loads(pathlib.Path(config).read_text())['plist']);original=os.replace
+def replace(src,dst,*args,**kwargs):
+    if pathlib.Path(dst)==target: return None
+    return original(src,dst,*args,**kwargs)
+sys.argv=[script,'rollback',config]
+with mock.patch.object(os,'replace',replace): runpy.run_path(script,run_name='__main__')
+"""
+        result=subprocess.run([sys.executable,'-c',harness,str(SCRIPT),str(self.config)],env=self.env,cwd=self.repo,capture_output=True,text=True)
+        self.assertEqual(result.returncode,1,result.stderr);self.assertIn('plist_restore',result.stderr)
+        rows=[json.loads(line) for line in (self.root/'.desktop-rollback-log.jsonl').read_text().splitlines()]
+        self.assertTrue(any(row.get('step')=='plist_restore' and row.get('exit_status') != 0 for row in rows))
+
     def test_continuity_subprocess_stderr_is_journaled(self):
         self.prepare_real_continuity_checker();self.assertEqual(self.run_release('install').returncode,0)
         env=dict(self.env,NODE_OPTIONS='--require='+str(self.root/'missing-preload.cjs'))
