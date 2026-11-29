@@ -1656,7 +1656,7 @@ export class ChatStoreController {
     const ids = streamId ? [streamId]
       : [...new Set(this.state.events.filter((event) => Number.isInteger(event.daemon_seq)).map((event) => event.stream_id))];
     for (const id of ids) {
-      if (!id || (this.historyReadHeads.has(id) && this.historyReadHeads.get(id) !== null)) continue;
+      if (!id || (this.historyReadHeads.has(id) && this.historyReadHeads.get(id) !== undefined)) continue;
       this.historyReadHeads.set(id, heldSeqRange(this.state, id)?.max ?? null);
     }
   }
