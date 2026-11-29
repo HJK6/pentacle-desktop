@@ -90,6 +90,15 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
       const status = lazy.chatHistoryStatus({ connected: state.connected, load: state.historyLoads[id], hasRows: rows, hasRendered: true });
       return rows && !status.retry ? { message: '', retry: false } : status;
     },
+    // A latest page that replaced this tab's rows leaves nothing below it, so
+    // older pages start again from its oldest row.
+    frame(frame) {
+      if (frame?.type !== 'stream_events' || !frame.stream_id) return;
+      const floor = store.takeHistoryReplace?.(frame.stream_id);
+      if (floor === undefined) return;
+      lazy.applyReplacePaging(state, frame.stream_id, floor);
+      onChange?.(frame.stream_id);
+    },
     hasOlder: id => lazy.historyHasOlder(state, id),
     loadingOlder: id => !!state.historyPaging[id]?.loading,
     loadOlder: (id, hasNewRows, stillWanted) => lazy.requestOlderHistory(state, id, cc, logger, {

@@ -227,6 +227,31 @@ function sameSummary(a: SummaryFields, b: SummaryFields): boolean {
   return a.last_text === b.last_text && a.last_kind === b.last_kind && a.last_event_at === b.last_event_at;
 }
 
+function heldSeqRange(state: PentacleStreamState, streamId: string, atMost = Infinity): { min: number; max: number } | null {
+  const events = state.eventBucketsByStream?.[streamId]?.events ?? state.events;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const event of events) {
+    const seq = event.daemon_seq;
+    if (event.stream_id !== streamId || !Number.isInteger(seq) || (seq as number) > atMost) continue;
+    if ((seq as number) < min) min = seq as number;
+    if ((seq as number) > max) max = seq as number;
+  }
+  return min === Infinity ? null : { min, max };
+}
+
+function dropDaemonRows(state: PentacleStreamState, streamId: string, atMost: number): PentacleStreamState {
+  const current = state.eventBucketsByStream?.[streamId]?.events
+    ?? state.events.filter((event) => event.stream_id === streamId);
+  const kept = current.filter((event) => !Number.isInteger(event.daemon_seq) || (event.daemon_seq as number) > atMost);
+  if (kept.length === current.length) return state;
+  const versions = state.eventContentVersionByStream ?? {};
+  return mutatePentacleEventBuckets({
+    ...state,
+    eventContentVersionByStream: { ...versions, [streamId]: (versions[streamId] ?? 0) + 1 },
+  }, { type: 'replace-stream', streamId, events: kept });
+}
+
 export class ChatStoreController {
   private state: PentacleStreamState;
   private limits: PentacleLimit[] = nullLimits();
@@ -236,6 +261,9 @@ export class ChatStoreController {
   // `__reconnect` frame's next_generation. Optimistic sends are stamped with
   // the current generation so onReconnect re-arms only the right ones.
   private socketGeneration = 0;
+  // Per stream, the oldest seq of the last latest-window page that replaced the
+  // rows this tab held, until the history paging takes it.
+  private historyReplaceFloors = new Map<string, number>();
   private voiceMetas = new Map<string, VoiceMeta>();
   private sendSessionGenerations = new Map<string, string>();
   private sendBridge: ChatSendBridge | null = null;
@@ -1606,6 +1634,13 @@ export class ChatStoreController {
     });
   }
 
+  /** The floor of a replace since the last call for this stream, if any. */
+  takeHistoryReplace(streamId: string): number | undefined {
+    const floor = this.historyReplaceFloors.get(streamId);
+    this.historyReplaceFloors.delete(streamId);
+    return floor;
+  }
+
   /**
    * Apply one RAW daemon frame. Switches on `frame.type` exactly like mobile's
    * handleMessage and dispatches to the matching reducer entry point. Unknown
@@ -1691,6 +1726,12 @@ export class ChatStoreController {
       // event applies plainly. The reconciliation path is a safe superset: with
       // no optimistic sends it falls back to applyPentacleEvent (no-op match).
       const event = frame.event as PentacleEvent;
+      // A re-sent or late row older than every daemon row held would sit alone
+      // under a gap; "Show earlier" reaches it instead.
+      if (Number.isInteger(event.daemon_seq) && event.stream_id) {
+        const range = heldSeqRange(this.state, event.stream_id);
+        if (range && (event.daemon_seq as number) < range.min) return this.state;
+      }
       // Phase 6b: snapshot the per-stream persisted count ONLY when the harness
       // diagnostics hook is installed. In production (hook null) we skip this
       // entirely — no extra work on the hot read path.
@@ -1729,6 +1770,26 @@ export class ChatStoreController {
       // and the parity chat UI (which renders from this reducer state) shows an
       // empty transcript — just the session-summary fallback divider.
       let next = this.state;
+      const streamId = typeof frame.stream_id === 'string' ? frame.stream_id : '';
+      const seqs = (frame.events as PentacleEvent[]).map(event => event.daemon_seq).filter(Number.isInteger) as number[];
+      if (streamId && Number.isFinite(frame.before_daemon_seq)) {
+        // An older page joins only rows held down to where it was read from;
+        // in a tab whose rows start higher it would sit under a gap.
+        const range = heldSeqRange(this.state, streamId);
+        if (!range || range.min > (frame.before_daemon_seq as number)) return this.state;
+      } else if (streamId && seqs.length) {
+        // A latest-window page that starts above every row held up to its own
+        // newest leaves a gap below it, so it replaces them. Daemon seqs are
+        // not dense per stream, so an adjacent page counts as a gap too. Rows
+        // newer than the page arrived live after it was read and stay.
+        const oldest = Math.min(...seqs);
+        const newest = Math.max(...seqs);
+        const held = heldSeqRange(this.state, streamId, newest);
+        if (held && oldest > held.max) {
+          next = dropDaemonRows(this.state, streamId, newest);
+          this.historyReplaceFloors.set(streamId, oldest);
+        }
+      }
       const remaining: PentacleEvent[] = [];
       for (const event of frame.events as PentacleEvent[]) {
         const id = event.optimistic_id;

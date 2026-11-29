@@ -1053,7 +1053,8 @@ try {
       const events = Array.isArray(reply?.events) ? reply.events : [];
       const merged = this._mergeStreamEvents(events);
       if (events.length > 0) {
-        this._forwardFrame({ type: 'stream_events', stream_id, events });
+        this._forwardFrame({ type: 'stream_events', stream_id, events,
+          ...(Number.isFinite(beforeDaemonSeq) ? { before_daemon_seq: Number(beforeDaemonSeq) } : {}) });
       }
       const exhausted = events.length < effectiveLimit;
       return { ok: true, stream_id, count: merged, received: events.length, complete: reply?.complete === true && Array.isArray(reply.events), exhausted, nextBeforeDaemonSeq: events.length ? Math.min(...events.map((event) => Number(event?.daemon_seq)).filter(Number.isFinite)) : null };
