@@ -18,6 +18,11 @@ function generationOf(options) {
   return options && options.generation ? { generation: String(options.generation) } : {};
 }
 
+function cursorArgs(cursor) {
+  if (!cursor || !Number.isInteger(cursor.seq)) return {};
+  return { afterDaemonSeq: cursor.seq, ...(cursor.generation ? { expectedSessionGeneration: String(cursor.generation) } : {}) };
+}
+
 function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, options = {}) {
   const id = String(streamId || '');
   if (!id || !streamState?.eventsLoadedFor || !streamState.connected) return false;
@@ -30,23 +35,35 @@ function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, opt
   const request = { status: 'loading', error: '', attempt: options.attempt || 0 };
   loads[id] = request;
   streamState.eventsLoadedFor.add(id);
+  // A stream read again after its connection dropped resumes from the cursor the
+  // tab captured then, so the daemon returns only what is newer.
+  const cursor = typeof options.cursorFor === 'function' ? options.cursorFor(id) : null;
   const complete = (reply) => {
     // Disconnect/retry replaces this identity. An older result cannot finish a new request.
     if (!streamState.connected || streamState.historyLoads?.[id] !== request) return;
-    if (!reply || reply.ok === false) {
+    if (reply?.ok === false && reply.error === 'history_replaced') {
+      // A replace already delivered this window and set the paging; nothing to retry.
+      request.status = 'loaded';
+    } else if (!reply || reply.ok === false) {
       request.status = 'error';
       request.error = String(reply?.error || 'History request failed');
       streamState.eventsLoadedFor.delete(id);
       logger.warn?.('[ChatStream] requestStreamEvents failed:', id, request.error);
     } else {
       request.status = 'loaded';
-      request.completeEmpty = reply.complete === true && reply.received === 0;
-      recordInitialPaging(streamState, id, reply);
+      if (reply.resumed) {
+        if (cursor) options.onCursorSettled?.(id);
+        // A resume read is never the history start, and a replace set the paging itself.
+        if (!reply.replaced) recordResumedPaging(streamState, id, options.minHeldSeq?.(id));
+      } else {
+        request.completeEmpty = reply.complete === true && reply.received === 0;
+        recordInitialPaging(streamState, id, reply);
+      }
     }
     options.onChange?.(id);
   };
   try {
-    Promise.resolve(cc.requestStreamEvents({ streamId: id, limit: INITIAL_HISTORY_EVENTS, ...generationOf(options) }))
+    Promise.resolve(cc.requestStreamEvents({ streamId: id, limit: INITIAL_HISTORY_EVENTS, ...generationOf(options), ...cursorArgs(cursor) }))
       .then(complete, error => complete({ ok: false, error: error?.message || error }));
   } catch (error) {
     complete({ ok: false, error: error?.message || error });
@@ -76,6 +93,22 @@ function recordInitialPaging(streamState, id, reply) {
     loading: false,
     paged: false,
   };
+}
+
+// A resume read seeds a missing cursor from the oldest row held, and never
+// marks the stream exhausted from how many rows it returned.
+function recordResumedPaging(streamState, id, minHeldSeq) {
+  const paging = streamState.historyPaging || (streamState.historyPaging = {});
+  if (paging[id] || !Number.isInteger(minHeldSeq)) return;
+  paging[id] = { cursor: minHeldSeq, exhausted: false, loading: false, paged: false };
+}
+
+// Every tab applies a forwarded replace: older pages start again from its floor,
+// and a walk still running on the old paging stops at its next page.
+function applyReplacePaging(streamState, streamId, floor) {
+  const paging = streamState.historyPaging || (streamState.historyPaging = {});
+  const cursor = Number.isInteger(floor) ? floor : null;
+  paging[String(streamId)] = { cursor, exhausted: cursor === null, loading: false, paged: false };
 }
 
 function historyHasOlder(streamState, streamId) {
@@ -159,7 +192,10 @@ function scheduleHistoryRetry(streamState, streamId, cc, logger = console, optio
     const current = streamState.historyLoads?.[id];
     if (!current || !streamState.connected || (current !== load && (current.lineage || current) !== lineage)) return;
     if (typeof options.stillNeeded === 'function' && !options.stillNeeded(id)) return;
-    ensureChatEventsLoaded(streamState, id, cc, logger, { retry: true, attempt: attempt + 1, onChange: options.onChange, generation: options.generation });
+    ensureChatEventsLoaded(streamState, id, cc, logger, {
+      retry: true, attempt: attempt + 1, onChange: options.onChange, generation: options.generation,
+      cursorFor: options.cursorFor, onCursorSettled: options.onCursorSettled, minHeldSeq: options.minHeldSeq,
+    });
     const next = streamState.historyLoads?.[id];
     if (next && next !== load && !next.lineage) next.lineage = lineage;
   }, HISTORY_RETRY_DELAYS_MS[attempt]);
@@ -225,4 +261,5 @@ module.exports = {
   HISTORY_PAGE_EVENTS,
   historyHasOlder,
   requestOlderHistory,
+  applyReplacePaging,
 };

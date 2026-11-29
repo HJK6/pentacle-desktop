@@ -227,6 +227,35 @@ function sameSummary(a: SummaryFields, b: SummaryFields): boolean {
   return a.last_text === b.last_text && a.last_kind === b.last_kind && a.last_event_at === b.last_event_at;
 }
 
+// The resume read's window: the same 64 events the desktop host asks for at once.
+const HISTORY_RESUME_WINDOW_EVENTS = 64;
+
+// Desktop history helpers. The vendored reducer only merges, so a resume read
+// that found rows missing replaces a stream's daemon rows here instead.
+function heldSeqRange(state: PentacleStreamState, streamId: string): { min: number; max: number } | null {
+  const events = state.eventBucketsByStream?.[streamId]?.events ?? state.events;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const event of events) {
+    if (event.stream_id !== streamId || !Number.isInteger(event.daemon_seq)) continue;
+    if (event.daemon_seq < min) min = event.daemon_seq;
+    if (event.daemon_seq > max) max = event.daemon_seq;
+  }
+  return min === Infinity ? null : { min, max };
+}
+
+function dropDaemonRows(state: PentacleStreamState, streamId: string): PentacleStreamState {
+  const current = state.eventBucketsByStream?.[streamId]?.events
+    ?? state.events.filter((event) => event.stream_id === streamId);
+  const kept = current.filter((event) => !Number.isInteger(event.daemon_seq));
+  if (kept.length === current.length) return state;
+  const versions = state.eventContentVersionByStream ?? {};
+  return mutatePentacleEventBuckets({
+    ...state,
+    eventContentVersionByStream: { ...versions, [streamId]: (versions[streamId] ?? 0) + 1 },
+  }, { type: 'replace-stream', streamId, events: kept });
+}
+
 export class ChatStoreController {
   private state: PentacleStreamState;
   private limits: PentacleLimit[] = nullLimits();
@@ -248,6 +277,10 @@ export class ChatStoreController {
   private originalRequests = new Map<string, unknown>();
   private summaryWrites = new Map<string, SummaryWrite>();
   private summaryOwners = new Map<string, string>();
+  // The session generation the last history reply reported, per stream.
+  private historyGenerations = new Map<string, string>();
+  // The newest seq up to which a history read proved this tab's rows complete.
+  private historyThrough = new Map<string, number>();
   private sendDispatches = new Set<string>();
   private reconcilingDispatches = new Set<string>();
   private webRecovery = new Map<string, { optimisticId: string; lostEpoch: number; attemptedEpoch?: number }>();
@@ -570,6 +603,39 @@ export class ChatStoreController {
     const current = this.state.historyExpandedStreamIds ?? [];
     if (current.includes(streamId)) return;
     this.setState({ ...this.state, historyExpandedStreamIds: [...current, streamId] });
+  }
+
+  /**
+   * Per stream with daemon rows: the resume cursor, the oldest seq held, and the
+   * session generation those rows belong to. The cursor never passes the newest
+   * seq a history read delivered (live rows can skip a row), and sits below the
+   * newest window of held rows, so the resume read returns that window again and
+   * refreshes rows a late re-broadcast changed.
+   */
+  historyCursors(): Record<string, { seq: number; minSeq: number; generation?: string }> {
+    const seqsByStream = new Map<string, number[]>();
+    for (const event of this.state.events) {
+      if (!event.stream_id || !Number.isInteger(event.daemon_seq)) continue;
+      const seqs = seqsByStream.get(event.stream_id);
+      if (seqs) seqs.push(event.daemon_seq);
+      else seqsByStream.set(event.stream_id, [event.daemon_seq]);
+    }
+    const result: Record<string, { seq: number; minSeq: number; generation?: string }> = {};
+    for (const [streamId, seqs] of seqsByStream) {
+      const sorted = [...new Set(seqs)].sort((a, b) => a - b);
+      const minSeq = sorted[0];
+      const windowFloor = sorted[Math.max(0, sorted.length - HISTORY_RESUME_WINDOW_EVENTS)];
+      const through = this.historyThrough.get(streamId) ?? minSeq - 1;
+      const entry: { seq: number; minSeq: number; generation?: string } = {
+        seq: Math.max(0, Math.min(through, windowFloor - 1)),
+        minSeq,
+      };
+      const fromSession = this.state.sessions.find((session) => session.stream_id === streamId)?.session_generation;
+      const generation = fromSession || this.historyGenerations.get(streamId);
+      if (generation) entry.generation = generation;
+      result[streamId] = entry;
+    }
+    return result;
   }
 
   /** Current immutable read-path state. */
@@ -1691,6 +1757,12 @@ export class ChatStoreController {
       // event applies plainly. The reconciliation path is a safe superset: with
       // no optimistic sends it falls back to applyPentacleEvent (no-op match).
       const event = frame.event as PentacleEvent;
+      // A re-sent or late row older than every daemon row held would sit alone
+      // under a gap; "Show earlier" reaches it instead.
+      if (Number.isInteger(event.daemon_seq) && event.stream_id) {
+        const range = heldSeqRange(this.state, event.stream_id);
+        if (range && event.daemon_seq < range.min) return this.state;
+      }
       // Phase 6b: snapshot the per-stream persisted count ONLY when the harness
       // diagnostics hook is installed. In production (hook null) we skip this
       // entirely — no extra work on the hot read path.
@@ -1728,7 +1800,28 @@ export class ChatStoreController {
       // Without this, the fetched ring lands only in the legacy renderer store
       // and the parity chat UI (which renders from this reducer state) shows an
       // empty transcript — just the session-summary fallback divider.
-      let next = this.state;
+      const streamId = typeof frame.stream_id === 'string' ? frame.stream_id : '';
+      if (streamId && typeof frame.session_generation === 'string' && frame.session_generation) {
+        this.historyGenerations.set(streamId, frame.session_generation);
+      }
+      const through = frame.history_through_daemon_seq;
+      if (streamId && frame.replace === true) this.historyThrough.delete(streamId);
+      if (streamId && typeof through === 'number' && Number.isInteger(through)) {
+        this.historyThrough.set(streamId, Math.max(through, this.historyThrough.get(streamId) ?? through));
+      }
+      // An older page joins only a tab that holds rows down to where it was read
+      // from; another tab whose rows start higher would show it under a gap.
+      const before = frame.before_daemon_seq;
+      if (streamId && typeof before === 'number' && Number.isFinite(before)) {
+        const range = heldSeqRange(this.state, streamId);
+        if (!range || range.min > before) return this.state;
+      }
+      // A replace leaves no daemon row from before it, then adds its events.
+      let next = frame.replace === true && streamId ? dropDaemonRows(this.state, streamId) : this.state;
+      if (next !== this.state && (frame.events as unknown[]).length === 0) {
+        this.setState(next);
+        return this.state;
+      }
       const remaining: PentacleEvent[] = [];
       for (const event of frame.events as PentacleEvent[]) {
         const id = event.optimistic_id;

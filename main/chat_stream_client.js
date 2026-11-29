@@ -34,6 +34,9 @@ const RESTART_RECOVERY_MS = 5000;
 // client, so a 500-event read is 63 pages. Every tab's read passes through
 // here, including tabs still running older script that ask with no limit.
 const HISTORY_REQUEST_MAX_EVENTS = 64;
+// Live events kept per in-flight resume read. Past this the oldest go, and a
+// replace is anchored at the oldest kept one instead of the page.
+const HISTORY_LIVE_BUFFER_MAX = 256;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { nullLimits, validatedLimits, limitsHealthFromFrame } = require('./limits_contract');
 
@@ -185,6 +188,10 @@ class ChatStreamClient {
     this._spawnCatalogRpcTimeoutMs = 15000;
     this._pending = new Map();
     this._streamEventChunks = new Map();
+    // Per stream: a counter raised by each forwarded replace, and the live-event
+    // buffers of resume reads still in flight.
+    this._replaceEpochs = new Map();
+    this._liveBuffers = new Map();
     this._livenessProbeInFlight = false;
     this._fetchBlobChunks = new Map();
     this._reconnectTimer = null;
@@ -583,6 +590,11 @@ try {
       this._fetchBlobChunks.delete(msg.request_id);
       pending.reject(msg);
     } else {
+      // Runs in the same synchronous step as the settling reply, before any
+      // later frame on the socket is handled.
+      if (pending.onOk && !pending.expired) {
+        try { pending.onOk(msg); } catch (error) { console.warn('[ChatStream] reply handler failed:', error?.message || error); }
+      }
       const session = msg.session || msg;
       const resolved = type === 'spawn.ok' && msg.state
         ? { ...session, state: msg.state } : session;
@@ -642,7 +654,7 @@ try {
       const settleReject = error => { clear(); release(); retryDiagnostic('rejected'); reject(error); };
       const pending = {
         prefix, resolve: settleResolve, reject: settleReject, expired: false,
-        rawResponse: options?.rawResponse === true,
+        rawResponse: options?.rawResponse === true, onOk: options?.onOk,
       };
       const timeout = () => {
         if (this._pending.get(request_id) !== pending) return;
@@ -1036,7 +1048,7 @@ try {
     });
   }
 
-  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, chunkLimit } = {}) {
+  async requestStreamEvents({ streamId, generation, limit, beforeDaemonSeq, afterDaemonSeq, expectedSessionGeneration, chunkLimit } = {}) {
     const stream_id = String(streamId || '');
     if (!stream_id) {
       return { ok: false, error: 'streamId is required' };
@@ -1047,18 +1059,130 @@ try {
     const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
     payload.limit = effectiveLimit;
     if (Number.isFinite(beforeDaemonSeq)) payload.before_daemon_seq = Number(beforeDaemonSeq);
+    // A resume read asks only for what is newer than the newest row the tab
+    // held when it lost the stream. Older pages never carry one.
+    const cursor = Number.isInteger(afterDaemonSeq) && afterDaemonSeq >= 0 && !('before_daemon_seq' in payload) && !generation
+      ? afterDaemonSeq : null;
+    const expected = cursor !== null && typeof expectedSessionGeneration === 'string' && expectedSessionGeneration
+      ? expectedSessionGeneration : null;
+    if (cursor !== null) payload.after_daemon_seq = cursor;
+    if (expected) payload.expected_session_generation = expected;
     if (Number.isFinite(chunkLimit)) payload.chunk_limit = Number(chunkLimit);
+    const read = { stream_id, cursor, expected, limit: effectiveLimit, beforeDaemonSeq: payload.before_daemon_seq,
+      epoch: null, buffer: null, guarded: !generation };
+    const closeBuffer = () => {
+      const buffers = read.buffer && this._liveBuffers.get(stream_id);
+      if (!buffers) return;
+      buffers.delete(read.buffer);
+      if (!buffers.size) this._liveBuffers.delete(stream_id);
+    };
+    let result = null;
     try {
-      const reply = await this.sendCommand(payload, 'request_stream_events');
-      const events = Array.isArray(reply?.events) ? reply.events : [];
-      const merged = this._mergeStreamEvents(events);
-      if (events.length > 0) {
-        this._forwardFrame({ type: 'stream_events', stream_id, events });
-      }
-      const exhausted = events.length < effectiveLimit;
-      return { ok: true, stream_id, count: merged, received: events.length, complete: reply?.complete === true && Array.isArray(reply.events), exhausted, nextBeforeDaemonSeq: events.length ? Math.min(...events.map((event) => Number(event?.daemon_seq)).filter(Number.isFinite)) : null };
+      const reply = await this.sendCommand(payload, 'request_stream_events', {
+        beforeSend: () => {
+          read.epoch = this._replaceEpochs.get(stream_id) || 0;
+          if (cursor === null) return;
+          read.buffer = { events: [], overflowed: false };
+          if (!this._liveBuffers.has(stream_id)) this._liveBuffers.set(stream_id, new Set());
+          this._liveBuffers.get(stream_id).add(read.buffer);
+        },
+        // The buffer closes in the same step the reply is forwarded, so every
+        // live event is either in the forwarded frame or forwarded after it.
+        onOk: (msg) => { closeBuffer(); result = this._settleStreamEvents(read, msg); },
+      });
+      return result || this._settleStreamEvents(read, reply);
     } catch (err) {
+      closeBuffer();
       return { ok: false, error: err?.error || err?.message || String(err) };
+    }
+  }
+
+  _settleStreamEvents(read, reply) {
+    const { stream_id, cursor, expected, limit, beforeDaemonSeq } = read;
+    const events = Array.isArray(reply?.events) ? reply.events : [];
+    const complete = reply?.complete === true && Array.isArray(reply?.events);
+    const sessionGeneration = typeof reply?.session_generation === 'string' && reply.session_generation
+      ? reply.session_generation : null;
+    const generationField = sessionGeneration ? { session_generation: sessionGeneration } : {};
+    // A read sent before a replace and answered after it would land beside the
+    // replaced window, so it is neither merged nor forwarded.
+    if (read.guarded && read.epoch !== null && (this._replaceEpochs.get(stream_id) || 0) !== read.epoch) {
+      return { ok: false, error: 'history_replaced', stream_id };
+    }
+    const seqOf = (event) => event?.daemon_seq;
+    const pageSeqs = events.map(seqOf).filter(Number.isInteger);
+    const oldest = pageSeqs.length ? Math.min(...pageSeqs) : null;
+    const newest = pageSeqs.length ? Math.max(...pageSeqs) : null;
+    const resume = cursor !== null && reply?.resume && typeof reply.resume === 'object' ? reply.resume : null;
+    let replace = false;
+    if (cursor !== null) {
+      // Only resume.complete says whether rows are missing after the cursor;
+      // the envelope's own complete only means the reply settled.
+      if (resume) replace = resume.complete !== true;
+      else {
+        replace = (events.length >= limit && oldest !== null && oldest > cursor)
+          || (expected !== null && sessionGeneration !== null && sessionGeneration !== expected);
+      }
+    }
+    if (!replace) {
+      const merged = this._mergeStreamEvents(events);
+      // How far a latest-window read proves the tab's history complete. Live
+      // events never do: some rows are never broadcast, or arrive out of order.
+      let through = null;
+      if (!Number.isFinite(beforeDaemonSeq) && read.guarded) {
+        through = Math.max(newest ?? -1, resume?.complete === true ? cursor : -1);
+        if (through < 0) through = null;
+      }
+      if (events.length > 0) {
+        this._forwardFrame({ type: 'stream_events', stream_id, events, ...generationField,
+          ...(Number.isFinite(beforeDaemonSeq) ? { before_daemon_seq: beforeDaemonSeq } : {}),
+          ...(through !== null ? { history_through_daemon_seq: through } : {}) });
+      }
+      return { ok: true, stream_id, count: merged, received: events.length, complete,
+        // A resume read is never the history start, whatever it returned.
+        exhausted: cursor === null && events.length < limit, nextBeforeDaemonSeq: oldest,
+        resumed: cursor !== null, ...(resume ? { resume } : {}), sessionGeneration };
+    }
+    const buffered = read.buffer ? read.buffer.events : [];
+    let floor;
+    let kept;
+    if (read.buffer?.overflowed) {
+      // Only the newest buffered events are known to join; page rows at or
+      // above the oldest of them are kept, since some are never broadcast.
+      floor = Math.min(...buffered.map(seqOf));
+      kept = events.filter((event) => !Number.isInteger(seqOf(event)) || seqOf(event) >= floor);
+    } else {
+      // An empty page means the stream held nothing at read time.
+      floor = events.length ? (Number.isInteger(resume?.oldest_daemon_seq) ? resume.oldest_daemon_seq : oldest) : null;
+      kept = events;
+    }
+    const seen = new Set();
+    const frameEvents = [...kept, ...buffered].filter((event) => {
+      const seq = seqOf(event);
+      if (!Number.isInteger(seq)) return true;
+      if (seen.has(seq)) return false;
+      seen.add(seq);
+      return true;
+    }).sort((a, b) => Number(seqOf(a) || 0) - Number(seqOf(b) || 0));
+    this._replaceEpochs.set(stream_id, (this._replaceEpochs.get(stream_id) || 0) + 1);
+    this._events = this._events.filter((event) => event?.stream_id !== stream_id || !Number.isFinite(event?.daemon_seq));
+    this._mergeStreamEvents(frameEvents);
+    this._forwardFrame({ type: 'stream_events', stream_id, events: frameEvents, replace: true, replace_floor: floor,
+      history_through_daemon_seq: newest, ...generationField });
+    return { ok: true, stream_id, count: frameEvents.length, received: events.length, complete,
+      exhausted: floor === null, nextBeforeDaemonSeq: floor, resumed: true, replaced: true,
+      ...(resume ? { resume } : {}), sessionGeneration };
+  }
+
+  _bufferLiveEvent(event) {
+    const buffers = this._liveBuffers.get(event?.stream_id);
+    if (!buffers || !Number.isInteger(event?.daemon_seq)) return;
+    for (const buffer of buffers) {
+      buffer.events.push(event);
+      if (buffer.events.length > HISTORY_LIVE_BUFFER_MAX) {
+        buffer.events.shift();
+        buffer.overflowed = true;
+      }
     }
   }
 
@@ -1719,6 +1843,7 @@ try {
         this._forwardFrame(msg);
         this._hostsStats = { ...msg.hosts };
       } else if (msg.type === 'chat.event' && msg.event) {
+        this._bufferLiveEvent(msg.event);
         this._forwardFrame(msg);
         if (msg.event.kind === 'DRAFT' && msg.event.stream_id) {
           this._drafts[msg.event.stream_id] = msg.event;

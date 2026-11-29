@@ -27,6 +27,23 @@ function newTailRows(items, previousTail) {
 function createChatHistory({ cc, store, onChange, logger = console, setTimer }) {
   const state = { connected: false, eventsLoadedFor: new Set(), historyLoads: {}, historyPaging: {} };
   let focused = [];
+  // Per stream, the newest row held when the connection was lost. It is not
+  // raised while pending, so rows that arrive afterwards cannot hide a gap, and
+  // it is used by the next latest-window read of that stream, on screen or not.
+  const cursors = {};
+  const heldCursors = () => store.historyCursors?.() || {};
+  function capture() {
+    for (const [id, cursor] of Object.entries(heldCursors())) {
+      if (cursors[id] || !Number.isInteger(cursor?.seq)) continue;
+      cursors[id] = { seq: cursor.seq, generation: cursor.generation || null };
+    }
+  }
+  const cursorOptions = {
+    // A stream whose rows have all left the store reads its newest window afresh.
+    cursorFor: id => (cursors[id] && heldCursors()[id] ? cursors[id] : null),
+    onCursorSettled: id => { delete cursors[id]; },
+    minHeldSeq: id => heldCursors()[id]?.minSeq,
+  };
   const select = (id, visibleCount) => store.selectSessionDetail(id, { visibleCount, includeDraft: false });
   const held = id => hasRows(select(id, FIRST_ROWS), () => select(id, 'all'));
   const forget = id => {
@@ -45,13 +62,13 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
 
   function ensure(id) {
     if (!id || !state.connected) return;
-    lazy.ensureChatEventsLoaded(state, id, cc, logger, { onChange });
+    lazy.ensureChatEventsLoaded(state, id, cc, logger, { onChange, ...cursorOptions });
     const load = state.historyLoads[id];
     if (!load || load.status === 'loading' || load.settled) return;
     const rows = held(id);
     if (load.status === 'loaded' && (rows || load.completeEmpty)) { load.settled = true; return; }
     lazy.scheduleHistoryRetry(state, id, cc, logger, {
-      hasRows: rows, onChange, setTimer,
+      hasRows: rows, onChange, setTimer, ...cursorOptions,
       stillNeeded: stream => focused.includes(stream) && (state.historyLoads[stream]?.status === 'error' || !held(stream)),
     });
   }
@@ -72,17 +89,27 @@ function createChatHistory({ cc, store, onChange, logger = console, setTimer }) 
     // A new connection may have missed events, so every load starts over.
     setConnected(connected) {
       if (state.connected === !!connected) return;
+      if (!connected) capture();
       state.connected = !!connected;
       restart();
     },
     // The daemon reconnected without the page ever seeing it go away (its
     // restart grace hides the disconnect), so the open chats are read again.
     reconnected() {
+      capture();
       if (state.connected) restart();
+    },
+    // A forwarded replace leaves this tab with no row from before its capture,
+    // so the cursor is spent and older pages restart from the new floor.
+    frame(frame) {
+      if (frame?.type !== 'stream_events' || frame.replace !== true || !frame.stream_id) return;
+      delete cursors[frame.stream_id];
+      lazy.applyReplacePaging(state, frame.stream_id, frame.replace_floor);
+      onChange?.(frame.stream_id);
     },
     retry(id) {
       if (!id || !state.connected) return;
-      lazy.ensureChatEventsLoaded(state, id, cc, logger, { retry: true, onChange });
+      lazy.ensureChatEventsLoaded(state, id, cc, logger, { retry: true, onChange, ...cursorOptions });
     },
     status(id) {
       if (state.connected && (state.historyLoads[id]?.settled || state.historyLoads[id]?.completeEmpty)) return { message: '', retry: false };
