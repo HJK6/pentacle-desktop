@@ -114,3 +114,26 @@ jobs:
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" DESKTOP_FIXTURE_ROOT="$isolated" \
             XDG_CONFIG_HOME="$isolated/home/.config" PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/desktop-browsers" \
             node test/e2e/desktop-gate.cjs "$GITHUB_WORKSPACE/daemon"
+  native-release-rehearsal:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Native rollback waits for the owned job and rehearses install, after readback and put-back
+        run: |
+          python3 scripts/desktop-release-test.py ReleaseRehearsal.test_native_bootout_allows_owned_job_to_finish_exiting \
+            ReleaseRehearsal.test_native_install_after_probe_and_one_command_rollback ReleaseRehearsal.test_rollback_waits_for_exiting_job_without_second_bootout \
+            ReleaseRehearsal.test_upgrade_rollback_waits_for_exiting_job_without_second_bootout ReleaseRehearsal.test_rollback_job_verify_deadline_fails_closed \
+            ReleaseRehearsal.test_rollback_job_verify_foreign_descriptor_fails_closed
+      - name: Live daemon identity binds the serving runtime
+        if: ${{ !cancelled() }}
+        run: node --test --test-name-pattern='post readback checks every surface' scripts/desktop-probe.test.cjs

@@ -361,7 +361,7 @@ test('post readback checks every surface without exposing paths or data', async 
     const wrongOrigin = await runProbe(['after', configPath, baselinePath, sha], { ...io, snapshot: async (origin, wrong) => wrong ? false : io.snapshot(origin, wrong) });
     assert.equal(wrongOrigin.ok, false); assert.equal(wrongOrigin.verdicts.wrongOriginRejected, false);
     const mismatchedRuntime = await runProbe(['after', configPath, baselinePath, sha], { ...io, snapshot: async (origin, wrong) => wrong ? true : origin === config.origin ? { connected: true, runtime_sha: 'e'.repeat(40), sessions: [] } : io.snapshot(origin) });
-    assert.equal(mismatchedRuntime.ok, false); assert.equal(mismatchedRuntime.verdicts.daemonIdentity, false);
+    assert.equal(mismatchedRuntime.verdicts.daemonIdentity, false, 'unrelated desktop snapshot must fail daemonIdentity'); assert.equal(mismatchedRuntime.ok, false);
     const wrongAsset = await runProbe(['after', configPath, baselinePath, sha], { ...io, get: async (origin, route) => route === '/next/' ? { status: 200, body: Buffer.from('wrong') } : io.get(origin, route) });
     assert.equal(wrongAsset.ok, false); assert.equal(wrongAsset.verdicts.assets, false);
     const wrongData = await runProbe(['after', configPath, baselinePath, sha], { ...io, get: async (origin, route) => route.startsWith('/dashboards/private/') ? { status: 200, body: Buffer.from('wrong') } : io.get(origin, route) });
@@ -369,6 +369,28 @@ test('post readback checks every surface without exposing paths or data', async 
     const changedCurrent = await runProbe(['after', configPath, baselinePath, sha], { ...io, health: async origin => origin === config.origin ? health : { ...health, build_id: 'd'.repeat(16) } });
     assert.equal(changedCurrent.ok, false); assert.equal(changedCurrent.verdicts.priorServicesUnchanged, false);
     await assert.rejects(() => runProbe(['after', configPath, baselinePath, sha], { ...io, targetListeners: () => ['999'] }), error => error.verdict === 'desktopPreimage');
+
+    const servingIO = { ...io, snapshot: async (_origin, wrong) => wrong ? true :
+      { connected: true, runtime_sha: 'd'.repeat(40), sessions: [] } };
+    const servingBefore = { ...baseline, ...await captureCurrent(servingIO, profile.chatStream.url) };
+    fs.writeFileSync(baselinePath, JSON.stringify(servingBefore));
+    const servingAfter = await runProbe(['after', configPath, baselinePath, sha], servingIO);
+    assert.notEqual(servingAfter.runtime_sha, runtime, 'fixture must exercise a runtime beyond the CI pin');
+    assert.equal(servingAfter.daemon, servingBefore.daemon);
+    assert.equal(servingAfter.verdicts.priorServicesUnchanged, true);
+    assert.equal(servingAfter.verdicts.daemonIdentity, true,
+      'connected desktop snapshot matching the unchanged serving daemon must pass daemonIdentity');
+    const desktopSnapshot = value => ({ ...servingIO, snapshot: async (origin, wrong) => wrong ? true : origin === config.origin ? value : servingIO.snapshot(origin) });
+    for (const [label, value] of [['unrelated', { connected: true, runtime_sha: 'e'.repeat(40), sessions: [] }],
+      ['disconnected', { connected: false, runtime_sha: 'd'.repeat(40), sessions: [] }],
+      ['malformed', { connected: true, runtime_sha: 'd'.repeat(40), sessions: {} }]]) {
+      const rejected = await runProbe(['after', configPath, baselinePath, sha], desktopSnapshot(value));
+      assert.equal(rejected.verdicts.daemonIdentity, false, label + ' desktop snapshot must fail daemonIdentity');
+      assert.equal(rejected.ok, false);
+    }
+    const drifted = await runProbe(['after', configPath, baselinePath, sha], { ...servingIO,
+      snapshot: async (_origin, wrong) => wrong ? true : { connected: true, runtime_sha: 'e'.repeat(40), sessions: [] } });
+    assert.equal(drifted.verdicts.daemonIdentity, false, 'drifted serving runtime must fail daemonIdentity');
 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
