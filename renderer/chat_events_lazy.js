@@ -54,7 +54,7 @@ function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, opt
       if (reply.resumed) {
         if (cursor) options.onCursorSettled?.(id);
         // A resume read is never the history start, and a replace set the paging itself.
-        if (!reply.replaced) recordResumedPaging(streamState, id, options.minHeldSeq?.(id));
+        applyReplacePaging(streamState, id, reply.nextBeforeDaemonSeq);
       } else {
         request.completeEmpty = reply.complete === true && reply.received === 0;
         recordInitialPaging(streamState, id, reply);
